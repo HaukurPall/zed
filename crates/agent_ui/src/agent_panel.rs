@@ -2360,11 +2360,23 @@ impl AgentPanel {
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
                 }
-                TerminalEvent::Bell => this.mark_terminal_notification(terminal_id, window, cx),
+                TerminalEvent::Bell => {
+                    this.mark_terminal_notification(terminal_id, None, window, cx)
+                }
+                TerminalEvent::Notification { title, body } => {
+                    let caption = [title.as_str(), body.as_str()]
+                        .into_iter()
+                        .filter(|text| !text.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(": ");
+                    let caption = (!caption.is_empty()).then(|| caption.into());
+                    this.mark_terminal_notification(terminal_id, caption, window, cx)
+                }
                 TerminalEvent::CloseTerminal => {
                     this.request_close_terminal_from_terminal_event(terminal_id, cx);
                 }
                 TerminalEvent::BlinkChanged(_)
+                | TerminalEvent::StatusChanged
                 | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
                 | TerminalEvent::NewNavigationTarget(_)
@@ -2769,6 +2781,7 @@ impl AgentPanel {
     fn mark_terminal_notification(
         &mut self,
         terminal_id: TerminalId,
+        caption: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2794,13 +2807,14 @@ impl AgentPanel {
                 self.terminal_status_visible(terminal_id, window, cx),
                 cx,
             );
-            self.show_terminal_notification(terminal_id, window, cx);
+            self.show_terminal_notification(terminal_id, caption, window, cx);
         }
     }
 
     fn show_terminal_notification(
         &mut self,
         terminal_id: TerminalId,
+        caption: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2817,7 +2831,7 @@ impl AgentPanel {
         let settings = AgentSettings::get_global(cx);
         if settings.notify_when_agent_waiting != NotifyWhenAgentWaiting::Never {
             window.request_attention();
-            self.post_terminal_system_notification(terminal_id, &title, window, cx);
+            self.post_terminal_system_notification(terminal_id, &title, caption, window, cx);
         }
     }
 
@@ -2825,6 +2839,7 @@ impl AgentPanel {
         &mut self,
         terminal_id: TerminalId,
         title: &SharedString,
+        caption: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2844,11 +2859,16 @@ impl AgentPanel {
                 .next()
                 .map(|worktree| worktree.read(cx).root_name_str().to_string())
         });
+        let body = match (caption, project_name) {
+            (Some(caption), Some(project_name)) => format!("{caption} · {project_name}").into(),
+            (Some(caption), None) => caption,
+            (None, project_name) => project_name.unwrap_or_default().into(),
+        };
         super::system_notifications::show(
             cx,
             tag.clone(),
             title.clone(),
-            project_name.unwrap_or_default().into(),
+            body,
             move |cx| {
                 if let Some(panel) = panel.upgrade() {
                     panel.update(cx, |panel, cx| {
@@ -7044,6 +7064,16 @@ impl AgentPanel {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn emit_test_terminal_bell(&mut self, terminal_id: TerminalId, cx: &mut Context<Self>) {
+        self.emit_test_terminal_event(terminal_id, TerminalEvent::Bell, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn emit_test_terminal_event(
+        &mut self,
+        terminal_id: TerminalId,
+        event: TerminalEvent,
+        cx: &mut Context<Self>,
+    ) {
         let Some(terminal_entity) = self
             .terminals
             .get(&terminal_id)
@@ -7052,7 +7082,7 @@ impl AgentPanel {
             return;
         };
         terminal_entity.update(cx, |_terminal, cx| {
-            cx.emit(TerminalEvent::Bell);
+            cx.emit(event);
         });
     }
 
@@ -11030,6 +11060,49 @@ mod tests {
                 .expect("first terminal should remain in the panel");
             assert!(!first_terminal.has_notification);
         });
+    }
+
+    #[gpui::test]
+    async fn test_terminal_notification_shows_its_text(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let first_terminal_id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Build", true, window, cx)
+            })
+            .expect("first test terminal should be inserted");
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("Server", true, window, cx)
+            })
+            .expect("second test terminal should be inserted");
+        cx.run_until_parked();
+
+        panel.update(&mut cx, |panel, cx| {
+            panel.emit_test_terminal_event(
+                first_terminal_id,
+                TerminalEvent::Notification {
+                    title: "cargo".into(),
+                    body: "Tests passed".into(),
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        panel.read_with(&cx, |panel, cx| {
+            let first_terminal = panel
+                .terminals(cx)
+                .into_iter()
+                .find(|terminal| terminal.id == first_terminal_id)
+                .expect("first terminal should remain in the panel");
+            assert!(first_terminal.has_notification);
+        });
+        let notification = cx
+            .delivered_system_notifications()
+            .into_iter()
+            .next()
+            .expect("terminal notification should show a system notification");
+        assert_eq!(notification.body.as_ref(), "cargo: Tests passed · project");
     }
 
     #[gpui::test]
