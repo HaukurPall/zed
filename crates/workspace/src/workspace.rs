@@ -6042,11 +6042,13 @@ impl Workspace {
             ]
             .into_iter()
             .find_map(|(dock, origin)| {
-                if dock.focus_handle(cx).contains_focused(window, cx) && dock.read(cx).is_open() {
-                    Some(origin)
-                } else {
-                    None
-                }
+                let dock = dock.read(cx);
+                // A zoomed panel renders outside its dock.
+                let is_focused = dock.focus_handle(cx).contains_focused(window, cx)
+                    || dock.active_panel().is_some_and(|panel| {
+                        panel.panel_focus_handle(cx).contains_focused(window, cx)
+                    });
+                (dock.is_open() && is_focused).then_some(origin)
             })
             .unwrap_or(Origin::Center)
         };
@@ -16408,6 +16410,37 @@ mod tests {
                 !panel.read(cx).focus_handle(cx).contains_focused(window, cx),
                 "Panel should not be focused after toggling with setting disabled"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_activate_pane_in_direction_from_zoomed_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let sidebar_focus_handle = cx.update(|_, cx| cx.focus_handle());
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.set_sidebar_focus_handle(Some(sidebar_focus_handle.clone()));
+            let panel = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        panel.update(cx, |_, cx| cx.emit(PanelEvent::ZoomIn));
+        cx.run_until_parked();
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
+            assert!(panel.read(cx).focus_handle(cx).contains_focused(window, cx));
+
+            workspace.activate_pane_in_direction(SplitDirection::Left, window, cx);
+            assert!(sidebar_focus_handle.is_focused(window));
+            assert_eq!(workspace.zoomed_position, Some(DockPosition::Left));
         });
     }
 
