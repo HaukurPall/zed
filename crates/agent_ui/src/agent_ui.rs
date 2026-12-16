@@ -4,6 +4,7 @@ mod agent_diff;
 mod agent_panel;
 mod agent_registry_ui;
 mod buffer_codegen;
+pub mod claude_code_thread;
 mod completion_provider;
 mod config_options;
 mod context;
@@ -399,6 +400,8 @@ actions!(
         ImportThreadsFromOtherChannels,
         /// Starts a new terminal thread.
         NewTerminalThread,
+        /// Starts a new terminal thread that runs Claude Code.
+        NewClaudeCodeThread,
     ]
 );
 
@@ -689,6 +692,7 @@ pub fn init(
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
+    claude_code_thread::init(cx);
 
     inline_assistant::init(fs.clone(), prompt_builder.clone(), cx);
     terminal_inline_assistant::init(fs.clone(), prompt_builder, cx);

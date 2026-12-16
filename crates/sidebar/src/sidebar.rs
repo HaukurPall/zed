@@ -121,6 +121,7 @@ enum SerializedSidebarView {
 enum NewEntryTarget {
     LastCreatedKind,
     Terminal,
+    ClaudeCode,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -1570,9 +1571,8 @@ impl Sidebar {
 
         cx.spawn_in(window, async move |this, cx| {
             let workspace = task.await?;
-            this.update_in(cx, |this, window, cx| match target {
-                NewEntryTarget::LastCreatedKind => this.create_new_entry(&workspace, window, cx),
-                NewEntryTarget::Terminal => this.create_new_terminal(&workspace, window, cx),
+            this.update_in(cx, |this, window, cx| {
+                this.create_entry_for_target(target, &workspace, window, cx)
             })?;
             anyhow::Ok(())
         })
@@ -6926,7 +6926,10 @@ impl Sidebar {
 
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
-            .icon(IconName::Terminal)
+            .icon(agent_ui::claude_code_thread::terminal_thread_icon(
+                terminal.metadata.terminal_id,
+                cx,
+            ))
             .when_some(icon_char, |this, icon_char| this.icon_char(icon_char))
             .worktrees(worktrees)
             .timestamp(timestamp)
@@ -7102,18 +7105,50 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.create_entry_in_selected_group(NewEntryTarget::Terminal, window, cx);
+    }
+
+    fn new_claude_code_thread(
+        &mut self,
+        _: &agent_ui::NewClaudeCodeThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_entry_in_selected_group(NewEntryTarget::ClaudeCode, window, cx);
+    }
+
+    fn create_entry_in_selected_group(
+        &mut self,
+        target: NewEntryTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         cx.stop_propagation();
 
         if let Some(key) = self.selected_group_key() {
             self.set_group_expanded(&key, true, cx);
             self.selection = None;
             if let Some(workspace) = self.workspace_for_group(&key, cx) {
-                self.create_new_terminal(&workspace, window, cx);
+                self.create_entry_for_target(target, &workspace, window, cx);
             } else {
-                self.open_workspace_and_create_entry(&key, NewEntryTarget::Terminal, window, cx);
+                self.open_workspace_and_create_entry(&key, target, window, cx);
             }
         } else if let Some(workspace) = self.active_workspace(cx) {
-            self.create_new_terminal(&workspace, window, cx);
+            self.create_entry_for_target(target, &workspace, window, cx);
+        }
+    }
+
+    fn create_entry_for_target(
+        &mut self,
+        target: NewEntryTarget,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            NewEntryTarget::LastCreatedKind => self.create_new_entry(workspace, window, cx),
+            NewEntryTarget::Terminal => self.create_new_terminal(workspace, false, window, cx),
+            NewEntryTarget::ClaudeCode => self.create_new_terminal(workspace, true, window, cx),
         }
     }
 
@@ -7319,11 +7354,28 @@ impl Sidebar {
             return;
         }
 
-        if self.should_create_terminal_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, window, cx);
+        if self.should_create_claude_code_thread_for_workspace(workspace, cx) {
+            self.create_new_terminal(workspace, true, window, cx);
+        } else if self.should_create_terminal_for_workspace(workspace, cx) {
+            self.create_new_terminal(workspace, false, window, cx);
         } else {
             self.create_new_thread(workspace, window, cx);
         }
+    }
+
+    fn should_create_claude_code_thread_for_workspace(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> bool {
+        workspace
+            .read(cx)
+            .panel::<AgentPanel>(cx)
+            .is_some_and(|panel| {
+                panel
+                    .read(cx)
+                    .should_create_claude_code_thread_for_new_entry(cx)
+            })
     }
 
     fn should_create_terminal_for_workspace(
@@ -7377,6 +7429,7 @@ impl Sidebar {
     fn create_new_terminal(
         &mut self,
         workspace: &Entity<Workspace>,
+        runs_claude_code: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7395,7 +7448,12 @@ impl Sidebar {
         workspace.update(cx, |workspace, cx| {
             if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                 panel.update(cx, |panel, cx| {
-                    panel.new_terminal(Some(workspace), AgentThreadSource::Sidebar, window, cx);
+                    let source = AgentThreadSource::Sidebar;
+                    if runs_claude_code {
+                        panel.new_claude_code_thread(Some(workspace), source, window, cx);
+                    } else {
+                        panel.new_terminal(Some(workspace), source, window, cx);
+                    }
                 });
             }
             workspace.focus_panel::<AgentPanel>(window, cx);
@@ -8351,6 +8409,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::rename_selected_thread))
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
+            .on_action(cx.listener(Self::new_claude_code_thread))
             .on_action(cx.listener(Self::toggle_archive))
             .on_action(cx.listener(Self::focus_sidebar_filter))
             .on_action(cx.listener(Self::on_toggle_thread_switcher))

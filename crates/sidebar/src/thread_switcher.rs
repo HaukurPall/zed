@@ -93,11 +93,13 @@ impl ThreadSwitcherEntry {
         }
     }
 
-    fn icon(&self) -> IconName {
+    fn icon(&self, cx: &App) -> IconName {
         match self {
             Self::Thread(entry) if entry.is_draft => IconName::Circle,
             Self::Thread(entry) => entry.icon,
-            Self::Terminal(_) => IconName::Terminal,
+            Self::Terminal(entry) => {
+                agent_ui::claude_code_thread::terminal_thread_icon(entry.metadata.terminal_id, cx)
+            }
         }
     }
 
@@ -417,7 +419,7 @@ impl Render for ThreadSwitcher {
 
                         ThreadItem::new(entry.element_id(), entry.title())
                             .rounded(true)
-                            .icon(entry.icon())
+                            .icon(entry.icon(cx))
                             .when(entry.is_draft(), |this| {
                                 this.icon_color(Color::Custom(
                                     cx.theme().colors().icon_muted.opacity(0.2),
