@@ -6923,6 +6923,13 @@ impl Sidebar {
                 Some((icon_char, title, positions)) => (Some(icon_char), title, positions),
                 None => (None, display_title, terminal.highlight_positions.clone()),
             };
+        let icon_char = icon_char.filter(|icon_char| {
+            !agent_ui::claude_code_thread::icon_stands_for_title_symbol(
+                terminal.metadata.terminal_id,
+                icon_char,
+                cx,
+            )
+        });
 
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
