@@ -423,7 +423,7 @@ pub(crate) struct ClaudeCodeLaunch {
     /// The project's folders other than the one the session starts in.
     /// Claude Code does not keep these across a resume.
     additional_directories: Vec<PathBuf>,
-    /// Settings that make Claude Code report the session it is in.
+    /// Settings with the hooks that tell Zed about the session.
     settings_file: PathBuf,
 }
 
@@ -532,8 +532,15 @@ pub(crate) fn session_report_file(terminal_id: TerminalId) -> PathBuf {
     thread_files_directory().join(format!("{}.session.json", terminal_id.to_key_string()))
 }
 
-/// Settings with a hook that saves what Claude Code says about a session each
-/// time it starts or moves to one: `/clear` and `/resume` change the session.
+/// Hooks have no terminal to write to; Claude Code writes `terminalSequence` to
+/// its own.
+const RING_BELL_COMMAND: &str = r#"printf '%s' '{"terminalSequence":"\u0007"}'"#;
+
+/// Settings with two hooks. One saves what Claude Code says about a session
+/// each time it starts or moves to one: `/clear` and `/resume` change the
+/// session. The other rings the terminal's bell when a turn ends: while
+/// background work is running, Claude Code reports itself as working, and
+/// rings a minute late or not at all.
 fn hook_settings(session_report_file: &Path) -> Result<String> {
     // Claude Code runs hook commands with `sh -c`; Windows is untested.
     let report = quote(session_report_file, ShellKind::Posix)?;
@@ -553,6 +560,12 @@ fn hook_settings(session_report_file: &Path) -> Result<String> {
                     // Prints nothing: Claude Code would add it to the
                     // conversation.
                     "command": format!("cat > {unfinished_report} && mv {unfinished_report} {report}"),
+                }],
+            }],
+            "Stop": [{
+                "hooks": [{
+                    "type": "command",
+                    "command": RING_BELL_COMMAND,
                 }],
             }],
         },
@@ -655,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hook_settings_save_the_session_report() {
+    fn test_hook_settings() {
         let settings = hook_settings(Path::new("/zed/my thread.session.json")).unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&settings).unwrap(),
@@ -670,8 +683,31 @@ mod tests {
                                         '/zed/my thread.session.json'",
                         }],
                     }],
+                    "Stop": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": RING_BELL_COMMAND,
+                        }],
+                    }],
                 },
             })
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_stop_hook_rings_the_bell(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let output = util::command::new_command("sh")
+            .arg("-c")
+            .arg(RING_BELL_COMMAND)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            json!({ "terminalSequence": "\u{7}" })
         );
     }
 
