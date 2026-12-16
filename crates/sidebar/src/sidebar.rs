@@ -370,6 +370,19 @@ struct TerminalEntry {
     highlight_positions: Vec<usize>,
 }
 
+impl TerminalEntry {
+    /// The status to show in the row, which has room for one icon. A program
+    /// can wait for the user while work it started is still running, so the
+    /// notification dot outranks the spinner.
+    fn displayed_status(&self) -> AgentThreadStatus {
+        if self.has_notification && self.status == AgentThreadStatus::Running {
+            AgentThreadStatus::Completed
+        } else {
+            self.status
+        }
+    }
+}
+
 impl ThreadEntry {
     /// Updates this thread entry with active thread information.
     ///
@@ -2594,6 +2607,12 @@ impl Sidebar {
                 })
         };
 
+        let notification_dot = (has_notifications && waiting_thread_count == 0).then(|| {
+            Icon::new(IconName::Circle)
+                .size(IconSize::Small)
+                .color(Color::Accent)
+        });
+
         let header = h_flex()
             .id(id)
             .group(&group_name)
@@ -2655,16 +2674,7 @@ impl Sidebar {
                                     .tooltip(Tooltip::text(tooltip_text)),
                             )
                         })
-                        .when(
-                            has_notifications && !has_running_threads && waiting_thread_count == 0,
-                            |this| {
-                                this.child(
-                                    Icon::new(IconName::Circle)
-                                        .size(IconSize::Small)
-                                        .color(Color::Accent),
-                                )
-                            },
-                        )
+                        .children(notification_dot)
                     })
                     .when(!has_filter, |this| {
                         this.child(
@@ -6941,7 +6951,7 @@ impl Sidebar {
             .worktrees(worktrees)
             .timestamp(timestamp)
             .notified(terminal.has_notification)
-            .status(terminal.status)
+            .status(terminal.displayed_status())
             .highlight_positions(highlight_positions)
             .selected(is_active)
             .focused(is_focused)

@@ -4749,6 +4749,63 @@ async fn test_agent_panel_terminal_notifications_update_sidebar(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn test_terminal_notification_outranks_running_status(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/my-project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Build", true, window, cx)
+        })
+        .expect("test terminal should be inserted");
+    cx.run_until_parked();
+
+    let mut terminal = sidebar.read_with(cx, |sidebar, _cx| {
+        sidebar
+            .contents
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ListEntry::Terminal(terminal) => Some(terminal.clone()),
+                _ => None,
+            })
+            .expect("the sidebar should list the terminal")
+    });
+    for (has_notification, status, displayed_status) in [
+        (
+            false,
+            AgentThreadStatus::Running,
+            AgentThreadStatus::Running,
+        ),
+        (
+            true,
+            AgentThreadStatus::Running,
+            AgentThreadStatus::Completed,
+        ),
+        (
+            true,
+            AgentThreadStatus::WaitingForConfirmation,
+            AgentThreadStatus::WaitingForConfirmation,
+        ),
+        (true, AgentThreadStatus::Error, AgentThreadStatus::Error),
+        (
+            true,
+            AgentThreadStatus::Completed,
+            AgentThreadStatus::Completed,
+        ),
+    ] {
+        terminal.has_notification = has_notification;
+        terminal.status = status;
+        assert_eq!(
+            terminal.displayed_status(),
+            displayed_status,
+            "{status:?}, notified: {has_notification}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
     let (multi_workspace, cx) =
