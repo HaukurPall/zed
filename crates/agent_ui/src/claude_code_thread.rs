@@ -98,6 +98,17 @@ pub fn terminal_thread_icon(terminal_id: TerminalId, cx: &App) -> IconName {
     }
 }
 
+/// What Claude Code puts in front of its terminal title while it waits for
+/// input.
+const IDLE_TITLE_SYMBOL: &str = "✳";
+
+/// Whether the thread's icon should be shown rather than `symbol`, which its
+/// terminal title starts with: Claude Code's idle symbol says no more than
+/// its logo.
+pub fn icon_stands_for_title_symbol(terminal_id: TerminalId, symbol: &str, cx: &App) -> bool {
+    symbol == IDLE_TITLE_SYMBOL && is_claude_code_thread(terminal_id, cx)
+}
+
 /// Makes `terminal_id` a Claude Code thread with a session id of its own.
 pub(crate) fn register(terminal_id: TerminalId, cx: &mut App) {
     update_state(cx, |state| {
@@ -774,6 +785,31 @@ mod tests {
         assert!(!fs.is_file(&hook_settings_file(terminal_id)).await);
         assert!(!fs.is_file(&session_report_file(terminal_id)).await);
         assert!(fs.is_file(&session_report_file(other_terminal_id)).await);
+    }
+
+    #[gpui::test]
+    fn test_icon_stands_for_the_idle_title_symbol(cx: &mut TestAppContext) {
+        let claude_code_terminal_id = TerminalId::new();
+        let shell_terminal_id = TerminalId::new();
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            init(cx);
+            register(claude_code_terminal_id, cx);
+
+            assert!(icon_stands_for_title_symbol(
+                claude_code_terminal_id,
+                "✳",
+                cx
+            ));
+            assert!(
+                !icon_stands_for_title_symbol(claude_code_terminal_id, "◐", cx),
+                "Claude Code is working"
+            );
+            assert!(
+                !icon_stands_for_title_symbol(shell_terminal_id, "✳", cx),
+                "the title of another program"
+            );
+        });
     }
 
     #[gpui::test]
