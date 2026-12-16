@@ -1,5 +1,5 @@
-//! Terminal threads that run a Claude Code session, and resume that session
-//! by id when the thread is restored.
+//! Terminal threads that run a Claude Code session, and resume the session
+//! Claude Code was in last when the thread is restored.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use collections::HashMap;
 use db::kvp::KeyValueStore;
-use fs::Fs;
+use fs::{Fs, RemoveOptions};
 use futures::{StreamExt as _, channel::oneshot};
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
@@ -108,11 +108,26 @@ pub(crate) fn register(terminal_id: TerminalId, cx: &mut App) {
 }
 
 pub(crate) fn forget(terminal_id: TerminalId, cx: &mut App) {
-    if is_claude_code_thread(terminal_id, cx) {
-        update_state(cx, |state| {
-            state.sessions.remove(&terminal_id.to_key_string());
-        });
+    if !is_claude_code_thread(terminal_id, cx) {
+        return;
     }
+    update_state(cx, |state| {
+        state.sessions.remove(&terminal_id.to_key_string());
+    });
+    let fs = <dyn Fs>::global(cx);
+    cx.background_spawn(async move {
+        for file in [
+            hook_settings_file(terminal_id),
+            session_report_file(terminal_id),
+        ] {
+            let options = RemoveOptions {
+                ignore_if_not_exists: true,
+                ..Default::default()
+            };
+            fs.remove_file(&file, options).await.log_err();
+        }
+    })
+    .detach();
 }
 
 /// Whether the entry created last in the workspace was a Claude Code thread.
@@ -397,15 +412,23 @@ pub(crate) struct ClaudeCodeLaunch {
     /// The project's folders other than the one the session starts in.
     /// Claude Code does not keep these across a resume.
     additional_directories: Vec<PathBuf>,
+    /// Settings that make Claude Code report the session it is in.
+    settings_file: PathBuf,
 }
 
 impl ClaudeCodeLaunch {
     #[cfg(test)]
-    pub(crate) fn new(session_id: Uuid, resume: bool, additional_directories: &[&str]) -> Self {
+    pub(crate) fn new(
+        session_id: Uuid,
+        resume: bool,
+        additional_directories: &[&str],
+        settings_file: impl Into<PathBuf>,
+    ) -> Self {
         Self {
             session_id,
             resume,
             additional_directories: additional_directories.iter().map(PathBuf::from).collect(),
+            settings_file: settings_file.into(),
         }
     }
 
@@ -420,19 +443,17 @@ impl ClaudeCodeLaunch {
         };
         // Shells can keep a line with a leading space out of their history;
         // fish does by default.
-        let mut command = format!(" claude {session_flag} {}", self.session_id);
+        let mut command = format!(
+            " claude {session_flag} {} --settings {}",
+            self.session_id,
+            quote(&self.settings_file, shell_kind)?
+        );
         if !self.additional_directories.is_empty() {
             command.push_str(" --add-dir");
         }
         for directory in &self.additional_directories {
-            let directory = directory
-                .to_str()
-                .with_context(|| format!("{directory:?} is not valid UTF-8"))?;
-            let quoted = shell_kind
-                .try_quote(directory)
-                .with_context(|| format!("{directory:?} cannot be quoted for the shell"))?;
             command.push(' ');
-            command.push_str(&quoted);
+            command.push_str(&quote(directory, shell_kind)?);
         }
         // Without `&&` the shell would also exit after a failure.
         if shell_kind.sequential_and_commands_separator() == "&&" {
@@ -450,19 +471,100 @@ pub(crate) fn launch(
     project: &Project,
     cx: &App,
 ) -> Option<Task<Result<ClaudeCodeLaunch>>> {
-    let session_id = session_id(terminal_id, cx)?;
+    let first_session_id = session_id(terminal_id, cx)?;
     let additional_directories = folders(project, cx)
         .into_iter()
         .filter(|folder| Some(folder.as_path()) != working_directory)
         .collect();
     let fs = project.fs().clone();
     Some(cx.background_spawn(async move {
+        let session_id = reported_session_id(fs.as_ref(), terminal_id)
+            .await?
+            .unwrap_or(first_session_id);
+        let settings_file = hook_settings_file(terminal_id);
+        fs.create_dir(&thread_files_directory()).await?;
+        fs.atomic_write(
+            settings_file.clone(),
+            hook_settings(&session_report_file(terminal_id))?,
+        )
+        .await?;
         Ok(ClaudeCodeLaunch {
             session_id,
             resume: has_transcript(fs, session_id).await?,
             additional_directories,
+            settings_file,
         })
     }))
+}
+
+fn quote(path: &Path, shell_kind: ShellKind) -> Result<String> {
+    let path = path
+        .to_str()
+        .with_context(|| format!("{path:?} is not valid UTF-8"))?;
+    let quoted = shell_kind
+        .try_quote(path)
+        .with_context(|| format!("{path:?} cannot be quoted for the shell"))?;
+    Ok(quoted.into_owned())
+}
+
+fn thread_files_directory() -> PathBuf {
+    paths::data_dir().join("claude_code_threads")
+}
+
+/// The settings file a thread's Claude Code is started with.
+pub(crate) fn hook_settings_file(terminal_id: TerminalId) -> PathBuf {
+    thread_files_directory().join(format!("{}.settings.json", terminal_id.to_key_string()))
+}
+
+/// Where a thread's Claude Code reports the session it is in.
+pub(crate) fn session_report_file(terminal_id: TerminalId) -> PathBuf {
+    thread_files_directory().join(format!("{}.session.json", terminal_id.to_key_string()))
+}
+
+/// Settings with a hook that saves what Claude Code says about a session each
+/// time it starts or moves to one: `/clear` and `/resume` change the session.
+fn hook_settings(session_report_file: &Path) -> Result<String> {
+    // Claude Code runs hook commands with `sh -c`; Windows is untested.
+    let report = quote(session_report_file, ShellKind::Posix)?;
+    let unfinished_report = quote(
+        &session_report_file.with_extension("json.part"),
+        ShellKind::Posix,
+    )?;
+    Ok(serde_json::json!({
+        "hooks": {
+            "SessionStart": [{
+                // Not "fork": that is also a copy made in the background,
+                // which the thread does not move to. A fork it does move to
+                // is not followed either.
+                "matcher": "startup|resume|clear",
+                "hooks": [{
+                    "type": "command",
+                    // Prints nothing: Claude Code would add it to the
+                    // conversation.
+                    "command": format!("cat > {unfinished_report} && mv {unfinished_report} {report}"),
+                }],
+            }],
+        },
+    })
+    .to_string())
+}
+
+/// What Claude Code passes to a `SessionStart` hook, as far as it is used.
+#[derive(Deserialize)]
+struct SessionReport {
+    session_id: Uuid,
+}
+
+/// The session the thread's Claude Code was in last, once it has reported one.
+async fn reported_session_id(fs: &dyn Fs, terminal_id: TerminalId) -> Result<Option<Uuid>> {
+    let session_report_file = session_report_file(terminal_id);
+    if !fs.is_file(&session_report_file).await {
+        return Ok(None);
+    }
+    let report = fs.load(&session_report_file).await?;
+    let report: SessionReport = serde_json::from_str(&report)
+        .with_context(|| format!("reading Claude Code's session from {session_report_file:?}"))?;
+    Ok(Some(report.session_id))
 }
 
 pub(crate) fn transcripts_directory() -> PathBuf {
@@ -502,6 +604,7 @@ mod tests {
             Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60),
             resume,
             additional_directories,
+            "/zed/thread.settings.json",
         )
     }
 
@@ -509,11 +612,13 @@ mod tests {
     fn test_command_starts_or_resumes_the_session() {
         assert_eq!(
             test_launch(false, &[]).command(ShellKind::Fish).unwrap(),
-            " claude --session-id 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 && exit"
+            " claude --session-id 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
+             --settings /zed/thread.settings.json && exit"
         );
         assert_eq!(
             test_launch(true, &[]).command(ShellKind::Posix).unwrap(),
-            " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 && exit"
+            " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
+             --settings /zed/thread.settings.json && exit"
         );
     }
 
@@ -521,7 +626,8 @@ mod tests {
     fn test_command_leaves_a_shell_without_and_open() {
         assert_eq!(
             test_launch(true, &[]).command(ShellKind::Nushell).unwrap(),
-            " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60"
+            " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
+             --settings /zed/thread.settings.json"
         );
     }
 
@@ -532,8 +638,142 @@ mod tests {
                 .command(ShellKind::Fish)
                 .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
+             --settings /zed/thread.settings.json \
              --add-dir /work/api '/work/my notes' \"/work/it's\" && exit"
         );
+    }
+
+    #[test]
+    fn test_hook_settings_save_the_session_report() {
+        let settings = hook_settings(Path::new("/zed/my thread.session.json")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&settings).unwrap(),
+            json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "matcher": "startup|resume|clear",
+                        "hooks": [{
+                            "type": "command",
+                            "command": "cat > '/zed/my thread.session.json.part' \
+                                        && mv '/zed/my thread.session.json.part' \
+                                        '/zed/my thread.session.json'",
+                        }],
+                    }],
+                },
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_hook_saves_what_claude_code_passes_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let thread_directory = directory.path().join("it's a thread");
+        std::fs::create_dir(&thread_directory).unwrap();
+        let session_report_file = thread_directory.join("thread.session.json");
+        let session_id = Uuid::new_v4();
+        let hook_input = directory.path().join("input.json");
+        std::fs::write(
+            &hook_input,
+            json!({ "session_id": session_id, "source": "clear" }).to_string(),
+        )
+        .unwrap();
+
+        let settings: serde_json::Value =
+            serde_json::from_str(&hook_settings(&session_report_file).unwrap()).unwrap();
+        let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let output = util::command::new_command("sh")
+            .arg("-c")
+            .arg(format!(
+                "{{ {command}; }} < {}",
+                quote(&hook_input, ShellKind::Posix).unwrap()
+            ))
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.stdout.is_empty(),
+            "Claude Code adds what the hook prints to the conversation"
+        );
+
+        let report: SessionReport =
+            serde_json::from_str(&std::fs::read_to_string(&session_report_file).unwrap()).unwrap();
+        assert_eq!(report.session_id, session_id);
+        assert_eq!(
+            std::fs::read_dir(&thread_directory).unwrap().count(),
+            1,
+            "the unfinished report is renamed, not left behind"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reported_session_id(cx: &mut TestAppContext) {
+        let terminal_id = TerminalId::new();
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        assert_eq!(
+            reported_session_id(fs.as_ref(), terminal_id).await.unwrap(),
+            None,
+            "Claude Code has not reported a session"
+        );
+
+        let session_id = Uuid::new_v4();
+        let report = json!({
+            "session_id": session_id,
+            "transcript_path": "/claude/projects/-work-api/session.jsonl",
+            "cwd": "/work/api",
+            "hook_event_name": "SessionStart",
+            "source": "clear",
+        });
+        fs.atomic_write(session_report_file(terminal_id), report.to_string())
+            .await
+            .unwrap();
+        assert_eq!(
+            reported_session_id(fs.as_ref(), terminal_id).await.unwrap(),
+            Some(session_id)
+        );
+
+        fs.atomic_write(session_report_file(terminal_id), "{}".to_string())
+            .await
+            .unwrap();
+        assert!(
+            reported_session_id(fs.as_ref(), terminal_id).await.is_err(),
+            "a report without a session id"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_forgetting_a_thread_removes_its_files(cx: &mut TestAppContext) {
+        let terminal_id = TerminalId::new();
+        let other_terminal_id = TerminalId::new();
+        let fs: Arc<dyn Fs> = FakeFs::new(cx.executor());
+        for file in [
+            hook_settings_file(terminal_id),
+            session_report_file(terminal_id),
+            session_report_file(other_terminal_id),
+        ] {
+            fs.atomic_write(file, "{}".to_string()).await.unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            <dyn Fs>::set_global(fs.clone(), cx);
+            init(cx);
+            register(terminal_id, cx);
+            register(other_terminal_id, cx);
+            forget(terminal_id, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(!fs.is_file(&hook_settings_file(terminal_id)).await);
+        assert!(!fs.is_file(&session_report_file(terminal_id)).await);
+        assert!(fs.is_file(&session_report_file(other_terminal_id)).await);
     }
 
     #[gpui::test]
@@ -543,8 +783,10 @@ mod tests {
         let workspace = WorkspaceId::from_i64(1);
         let other_workspace = WorkspaceId::from_i64(2);
         let new_workspace = WorkspaceId::from_i64(3);
+        let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
+            <dyn Fs>::set_global(fs, cx);
             init(cx);
             register(kept, cx);
             register(closed, cx);

@@ -8410,6 +8410,24 @@ mod tests {
         let session_id = cx
             .update(|_, cx| crate::claude_code_thread::session_id(terminal_id, cx))
             .expect("the thread should have a Claude Code session");
+        claude_code_line_for_session(
+            panel,
+            terminal_id,
+            session_id,
+            resume,
+            additional_directories,
+            cx,
+        )
+    }
+
+    fn claude_code_line_for_session(
+        panel: &Entity<AgentPanel>,
+        terminal_id: TerminalId,
+        session_id: uuid::Uuid,
+        resume: bool,
+        additional_directories: &[&str],
+        cx: &mut VisualTestContext,
+    ) -> String {
         let shell_kind = panel.read_with(cx, |panel, cx| {
             panel
                 .terminals
@@ -8425,6 +8443,7 @@ mod tests {
             session_id,
             resume,
             additional_directories,
+            crate::claude_code_thread::hook_settings_file(terminal_id),
         )
         .command(shell_kind)
         .expect("the command should be buildable");
@@ -8500,9 +8519,25 @@ mod tests {
             );
         });
 
+        let fs = panel.read_with(&cx, |panel, _| panel.fs.as_fake());
+        let settings_file = crate::claude_code_thread::hook_settings_file(terminal_id);
+        assert!(
+            fs.is_file(&settings_file).await,
+            "the session is started with settings of the thread's own"
+        );
+        let session_report_file = crate::claude_code_thread::session_report_file(terminal_id);
+        assert!(
+            fs.load(&settings_file)
+                .await
+                .expect("the settings should be readable")
+                .contains(session_report_file.to_str().expect("a UTF-8 path")),
+            "the settings should have the session reported to the thread's own file"
+        );
+
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.close_terminal(terminal_id, window, cx);
         });
+        cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(
                 !crate::claude_code_thread::is_claude_code_thread(terminal_id, cx),
@@ -8513,6 +8548,7 @@ mod tests {
                 cx
             ));
         });
+        assert!(!fs.is_file(&settings_file).await);
     }
 
     #[gpui::test]
@@ -8626,25 +8662,55 @@ mod tests {
         };
         let unused_terminal_id = TerminalId::new();
         let used_terminal_id = TerminalId::new();
-        let used_session_id = cx.update(|_, cx| {
-            crate::claude_code_thread::register(unused_terminal_id, cx);
-            crate::claude_code_thread::register(used_terminal_id, cx);
-            crate::claude_code_thread::session_id(used_terminal_id, cx)
-                .expect("the thread should have a Claude Code session")
+        let moved_terminal_id = TerminalId::new();
+        let cleared_terminal_id = TerminalId::new();
+        let [unused_session_id, used_session_id] = cx.update(|_, cx| {
+            for terminal_id in [
+                unused_terminal_id,
+                used_terminal_id,
+                moved_terminal_id,
+                cleared_terminal_id,
+            ] {
+                crate::claude_code_thread::register(terminal_id, cx);
+            }
+            [unused_terminal_id, used_terminal_id].map(|terminal_id| {
+                crate::claude_code_thread::session_id(terminal_id, cx)
+                    .expect("the thread should have a Claude Code session")
+            })
         });
+        let moved_session_id = uuid::Uuid::new_v4();
+        let cleared_session_id = uuid::Uuid::new_v4();
         let fs = panel.read_with(&cx, |panel, _| panel.fs.as_fake());
+        for (terminal_id, session_id, source) in [
+            (moved_terminal_id, moved_session_id, "resume"),
+            (cleared_terminal_id, cleared_session_id, "clear"),
+        ] {
+            fs.atomic_write(
+                crate::claude_code_thread::session_report_file(terminal_id),
+                json!({ "session_id": session_id, "source": source }).to_string(),
+            )
+            .await
+            .expect("the session report should be written");
+        }
         let transcripts_directory = crate::claude_code_thread::transcripts_directory();
         fs.insert_tree(&transcripts_directory, json!({ "-project": {} }))
             .await;
-        fs.insert_file(
-            transcripts_directory
-                .join("-project")
-                .join(format!("{used_session_id}.jsonl")),
-            Vec::new(),
-        )
-        .await;
+        for session_id in [used_session_id, moved_session_id] {
+            fs.insert_file(
+                transcripts_directory
+                    .join("-project")
+                    .join(format!("{session_id}.jsonl")),
+                Vec::new(),
+            )
+            .await;
+        }
 
-        for (terminal_id, resume) in [(unused_terminal_id, false), (used_terminal_id, true)] {
+        for (terminal_id, session_id, resume) in [
+            (unused_terminal_id, unused_session_id, false),
+            (used_terminal_id, used_session_id, true),
+            (moved_terminal_id, moved_session_id, true),
+            (cleared_terminal_id, cleared_session_id, false),
+        ] {
             spawn_next_terminal_without_shell(&panel, &mut cx);
             panel.update_in(&mut cx, |panel, window, cx| {
                 panel.restore_terminal(
@@ -8659,14 +8725,16 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(
                 typed_into_terminal(&panel, terminal_id, &mut cx),
-                vec![claude_code_line(
+                vec![claude_code_line_for_session(
                     &panel,
                     terminal_id,
+                    session_id,
                     resume,
                     &["/other"],
                     &mut cx
                 )],
-                "only a session with a transcript is resumed (resume: {resume})"
+                "the session Claude Code reported last is resumed, if it has a transcript \
+                 (resume: {resume})"
             );
         }
     }
