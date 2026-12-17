@@ -564,22 +564,25 @@ fn hook_settings(session_report_file: &Path) -> Result<String> {
         &session_report_file.with_extension("json.part"),
         ShellKind::Posix,
     )?;
+    // Prints nothing: Claude Code would add it to the conversation.
+    //
+    // Background sessions run these hooks too, and have `CLAUDE_JOB_DIR` set.
+    // They are skipped: the copy `/fork` makes starts as "fork", just like the
+    // session `/branch` moves to, but the thread stays where it is. This also
+    // skips a session the user sends to the background and attaches to again.
+    let report_session = format!(
+        "[ -n \"$CLAUDE_JOB_DIR\" ] || \
+         {{ cat > {unfinished_report} && mv {unfinished_report} {report}; }}"
+    );
     Ok(serde_json::json!({
         // Claude Code's own alerts can't be turned off one by one. The
         // `Notification` hook runs without them, and rings for the rest.
         "preferredNotifChannel": "notifications_disabled",
         "hooks": {
             "SessionStart": [{
-                // Not "fork": that is also a copy made in the background,
-                // which the thread does not move to. A fork it does move to
-                // is not followed either.
-                "matcher": "startup|resume|clear",
-                "hooks": [{
-                    "type": "command",
-                    // Prints nothing: Claude Code would add it to the
-                    // conversation.
-                    "command": format!("cat > {unfinished_report} && mv {unfinished_report} {report}"),
-                }],
+                // Not "compact", which stays in the same session.
+                "matcher": "startup|resume|clear|fork",
+                "hooks": [{ "type": "command", "command": report_session }],
             }],
             // Claude Code reports itself as done only once its background work
             // has ended too, which can be long after the turn.
@@ -702,12 +705,13 @@ mod tests {
                 "preferredNotifChannel": "notifications_disabled",
                 "hooks": {
                     "SessionStart": [{
-                        "matcher": "startup|resume|clear",
+                        "matcher": "startup|resume|clear|fork",
                         "hooks": [{
                             "type": "command",
-                            "command": "cat > '/zed/my thread.session.json.part' \
+                            "command": "[ -n \"$CLAUDE_JOB_DIR\" ] || \
+                                        { cat > '/zed/my thread.session.json.part' \
                                         && mv '/zed/my thread.session.json.part' \
-                                        '/zed/my thread.session.json'",
+                                        '/zed/my thread.session.json'; }",
                         }],
                     }],
                     "Stop": [{
@@ -745,36 +749,33 @@ mod tests {
         );
     }
 
+    /// Runs the `SessionStart` hook with `input` as Claude Code does.
+    /// `job_directory` is only set in background sessions.
     #[cfg(unix)]
-    #[gpui::test]
-    async fn test_hook_saves_what_claude_code_passes_it(cx: &mut TestAppContext) {
-        cx.executor().allow_parking();
-        let directory = tempfile::tempdir().unwrap();
-        let thread_directory = directory.path().join("it's a thread");
-        std::fs::create_dir(&thread_directory).unwrap();
-        let session_report_file = thread_directory.join("thread.session.json");
-        let session_id = Uuid::new_v4();
-        let hook_input = directory.path().join("input.json");
-        std::fs::write(
-            &hook_input,
-            json!({ "session_id": session_id, "source": "clear" }).to_string(),
-        )
-        .unwrap();
+    async fn run_session_start_hook(
+        session_report_file: &Path,
+        input: serde_json::Value,
+        job_directory: Option<&Path>,
+    ) {
+        let input_directory = tempfile::tempdir().unwrap();
+        let input_file = input_directory.path().join("input.json");
+        std::fs::write(&input_file, input.to_string()).unwrap();
 
         let settings: serde_json::Value =
-            serde_json::from_str(&hook_settings(&session_report_file).unwrap()).unwrap();
-        let command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            serde_json::from_str(&hook_settings(session_report_file).unwrap()).unwrap();
+        let hook_command = settings["hooks"]["SessionStart"][0]["hooks"][0]["command"]
             .as_str()
             .unwrap();
-        let output = util::command::new_command("sh")
-            .arg("-c")
-            .arg(format!(
-                "{{ {command}; }} < {}",
-                quote(&hook_input, ShellKind::Posix).unwrap()
-            ))
-            .output()
-            .await
-            .unwrap();
+        let mut command = util::command::new_command("sh");
+        command.arg("-c").arg(format!(
+            "{{ {hook_command}; }} < {}",
+            quote(&input_file, ShellKind::Posix).unwrap()
+        ));
+        match job_directory {
+            Some(job_directory) => command.env("CLAUDE_JOB_DIR", job_directory),
+            None => command.env_remove("CLAUDE_JOB_DIR"),
+        };
+        let output = command.output().await.unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -784,7 +785,24 @@ mod tests {
             output.stdout.is_empty(),
             "Claude Code adds what the hook prints to the conversation"
         );
+    }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_hook_saves_what_claude_code_passes_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let thread_directory = directory.path().join("it's a thread");
+        std::fs::create_dir(&thread_directory).unwrap();
+        let session_report_file = thread_directory.join("thread.session.json");
+
+        let session_id = Uuid::new_v4();
+        run_session_start_hook(
+            &session_report_file,
+            json!({ "session_id": session_id, "source": "clear" }),
+            None,
+        )
+        .await;
         let report: SessionReport =
             serde_json::from_str(&std::fs::read_to_string(&session_report_file).unwrap()).unwrap();
         assert_eq!(report.session_id, session_id);
@@ -793,6 +811,27 @@ mod tests {
             1,
             "the unfinished report is renamed, not left behind"
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_background_sessions_are_not_followed(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let session_report_file = directory.path().join("thread.session.json");
+        std::fs::write(&session_report_file, "the thread's session").unwrap();
+
+        run_session_start_hook(
+            &session_report_file,
+            json!({ "session_id": Uuid::new_v4(), "source": "fork" }),
+            Some(Path::new("/claude/jobs/1635a3db")),
+        )
+        .await;
+        assert_eq!(
+            std::fs::read_to_string(&session_report_file).unwrap(),
+            "the thread's session"
+        );
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 
     #[gpui::test]
