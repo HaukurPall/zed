@@ -536,11 +536,27 @@ pub(crate) fn session_report_file(terminal_id: TerminalId) -> PathBuf {
 /// its own.
 const RING_BELL_COMMAND: &str = r#"printf '%s' '{"terminalSequence":"\u0007"}'"#;
 
-/// Settings with two hooks. One saves what Claude Code says about a session
-/// each time it starts or moves to one: `/clear` and `/resume` change the
-/// session. The other rings the terminal's bell when a turn ends: while
-/// background work is running, Claude Code reports itself as working, and
-/// rings a minute late or not at all.
+/// The notifications that ring the terminal's bell. Types are left out rather
+/// than listed, so that one Claude Code adds rings until it is added here.
+///
+/// - `idle_prompt` comes a minute after a turn has ended, which the `Stop` hook
+///   has rung for.
+/// - `permission_prompt`, also sent for multiple-choice questions, and the
+///   `elicitation_` dialogs of MCP servers come once the user has not typed for
+///   six seconds. Claude Code reports itself as blocked as soon as it shows one.
+/// - The other `elicitation_` types follow from what the user just did.
+const RINGING_NOTIFICATIONS: &str = "^(?!idle_prompt$|permission_prompt$|elicitation_)";
+
+/// Settings that make Claude Code report its session, and mark the thread once
+/// for each thing that may need the user. A second mark for the same thing
+/// would come back after the user has looked at the thread and moved on.
+///
+/// Claude Code's status reports (OSC 7501) already mark the thread when Claude
+/// Code is done, blocked or stopped by an error, so the hooks only ring for
+/// what those miss. Without the reports, what is left out here goes unnoticed:
+/// Claude Code only sends them to a terminal that supports them, as the ghostty
+/// backend does, and not with `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` set. What it
+/// reports, and when, is as of version 2.1.351.
 fn hook_settings(session_report_file: &Path) -> Result<String> {
     // Claude Code runs hook commands with `sh -c`; Windows is untested.
     let report = quote(session_report_file, ShellKind::Posix)?;
@@ -549,6 +565,9 @@ fn hook_settings(session_report_file: &Path) -> Result<String> {
         ShellKind::Posix,
     )?;
     Ok(serde_json::json!({
+        // Claude Code's own alerts can't be turned off one by one. The
+        // `Notification` hook runs without them, and rings for the rest.
+        "preferredNotifChannel": "notifications_disabled",
         "hooks": {
             "SessionStart": [{
                 // Not "fork": that is also a copy made in the background,
@@ -562,11 +581,18 @@ fn hook_settings(session_report_file: &Path) -> Result<String> {
                     "command": format!("cat > {unfinished_report} && mv {unfinished_report} {report}"),
                 }],
             }],
+            // Claude Code reports itself as done only once its background work
+            // has ended too, which can be long after the turn.
+            //
+            // A turn that an API error ends runs `StopFailure` instead. That
+            // has no hook: the error is reported right away, also while
+            // background work is running.
             "Stop": [{
-                "hooks": [{
-                    "type": "command",
-                    "command": RING_BELL_COMMAND,
-                }],
+                "hooks": [{ "type": "command", "command": RING_BELL_COMMAND }],
+            }],
+            "Notification": [{
+                "matcher": RINGING_NOTIFICATIONS,
+                "hooks": [{ "type": "command", "command": RING_BELL_COMMAND }],
             }],
         },
     })
@@ -673,6 +699,7 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&settings).unwrap(),
             json!({
+                "preferredNotifChannel": "notifications_disabled",
                 "hooks": {
                     "SessionStart": [{
                         "matcher": "startup|resume|clear",
@@ -689,6 +716,13 @@ mod tests {
                             "command": RING_BELL_COMMAND,
                         }],
                     }],
+                    "Notification": [{
+                        "matcher": "^(?!idle_prompt$|permission_prompt$|elicitation_)",
+                        "hooks": [{
+                            "type": "command",
+                            "command": RING_BELL_COMMAND,
+                        }],
+                    }],
                 },
             })
         );
@@ -696,7 +730,7 @@ mod tests {
 
     #[cfg(unix)]
     #[gpui::test]
-    async fn test_stop_hook_rings_the_bell(cx: &mut TestAppContext) {
+    async fn test_ring_bell_command(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let output = util::command::new_command("sh")
             .arg("-c")
