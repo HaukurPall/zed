@@ -124,6 +124,13 @@ enum NewEntryTarget {
     ClaudeCode,
 }
 
+enum NewTerminal {
+    Shell,
+    ClaudeCode,
+    /// A Claude Code thread with a copy of this one's conversation.
+    ClaudeCodeFork(TerminalThreadMetadata),
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SerializedSidebar {
     #[serde(default)]
@@ -7009,26 +7016,57 @@ impl Sidebar {
         let terminal_id = terminal.metadata.terminal_id;
         let rename_title = terminal.metadata.editable_title();
         let sidebar = cx.weak_entity();
+        // The agent panel of a closed workspace is not there yet when the
+        // workspace has just been opened.
+        let fork_original = match &terminal.workspace {
+            ThreadEntryWorkspace::Open(workspace)
+                if agent_ui::claude_code_thread::is_claude_code_thread(terminal_id, cx) =>
+            {
+                Some((workspace.clone(), terminal.metadata.clone()))
+            }
+            ThreadEntryWorkspace::Open(_) | ThreadEntryWorkspace::Closed { .. } => None,
+        };
 
         right_click_menu(context_menu_id)
             .trigger(move |_, _, _| terminal_item)
             .menu(move |window, cx| {
                 let sidebar = sidebar.clone();
                 let rename_title = rename_title.clone();
+                let fork_original = fork_original.clone();
                 ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                    menu.entry("Rename Title", None, move |window, cx| {
-                        sidebar
-                            .update(cx, |sidebar, cx| {
-                                sidebar.start_renaming_entry(
-                                    ix,
-                                    RenameTarget::Terminal(terminal_id),
-                                    rename_title.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .ok();
+                    menu.entry("Rename Title", None, {
+                        let sidebar = sidebar.clone();
+                        move |window, cx| {
+                            sidebar
+                                .update(cx, |sidebar, cx| {
+                                    sidebar.start_renaming_entry(
+                                        ix,
+                                        RenameTarget::Terminal(terminal_id),
+                                        rename_title.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .ok();
+                        }
                     })
+                    .when_some(
+                        fork_original,
+                        |menu, (workspace, original)| {
+                            menu.entry("Fork Thread", None, move |window, cx| {
+                                sidebar
+                                    .update(cx, |sidebar, cx| {
+                                        sidebar.create_new_terminal(
+                                            &workspace,
+                                            NewTerminal::ClaudeCodeFork(original.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    })
+                                    .ok();
+                            })
+                        },
+                    )
                 })
             })
             .into_any_element()
@@ -7164,8 +7202,12 @@ impl Sidebar {
     ) {
         match target {
             NewEntryTarget::LastCreatedKind => self.create_new_entry(workspace, window, cx),
-            NewEntryTarget::Terminal => self.create_new_terminal(workspace, false, window, cx),
-            NewEntryTarget::ClaudeCode => self.create_new_terminal(workspace, true, window, cx),
+            NewEntryTarget::Terminal => {
+                self.create_new_terminal(workspace, NewTerminal::Shell, window, cx)
+            }
+            NewEntryTarget::ClaudeCode => {
+                self.create_new_terminal(workspace, NewTerminal::ClaudeCode, window, cx)
+            }
         }
     }
 
@@ -7372,9 +7414,9 @@ impl Sidebar {
         }
 
         if self.should_create_claude_code_thread_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, true, window, cx);
+            self.create_new_terminal(workspace, NewTerminal::ClaudeCode, window, cx);
         } else if self.should_create_terminal_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, false, window, cx);
+            self.create_new_terminal(workspace, NewTerminal::Shell, window, cx);
         } else {
             self.create_new_thread(workspace, window, cx);
         }
@@ -7446,7 +7488,7 @@ impl Sidebar {
     fn create_new_terminal(
         &mut self,
         workspace: &Entity<Workspace>,
-        runs_claude_code: bool,
+        new_terminal: NewTerminal,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -7466,10 +7508,20 @@ impl Sidebar {
             if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                 panel.update(cx, |panel, cx| {
                     let source = AgentThreadSource::Sidebar;
-                    if runs_claude_code {
-                        panel.new_claude_code_thread(Some(workspace), source, window, cx);
-                    } else {
-                        panel.new_terminal(Some(workspace), source, window, cx);
+                    match new_terminal {
+                        NewTerminal::Shell => {
+                            panel.new_terminal(Some(workspace), source, window, cx)
+                        }
+                        NewTerminal::ClaudeCode => {
+                            panel.new_claude_code_thread(Some(workspace), source, window, cx)
+                        }
+                        NewTerminal::ClaudeCodeFork(original) => panel.fork_claude_code_thread(
+                            &original,
+                            Some(workspace),
+                            source,
+                            window,
+                            cx,
+                        ),
                     }
                 });
             }

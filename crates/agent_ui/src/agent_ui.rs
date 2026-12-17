@@ -402,6 +402,8 @@ actions!(
         NewTerminalThread,
         /// Starts a new terminal thread that runs Claude Code.
         NewClaudeCodeThread,
+        /// Opens a copy of the active Claude Code thread's conversation in a new thread.
+        ForkClaudeCodeThread,
     ]
 );
 
