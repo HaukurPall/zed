@@ -31,6 +31,11 @@ const STATE_KEY: &str = "agent_panel__claude_code_threads";
 struct State {
     /// Claude Code session id by terminal thread id.
     sessions: HashMap<String, Uuid>,
+    /// The session a fork copies the conversation of, by terminal thread id of
+    /// the fork. Claude Code saves the copy with the fork's first message.
+    /// Until then, restoring the fork makes a new copy, which has what was
+    /// said in the source since.
+    fork_sources: HashMap<String, Uuid>,
     /// Whether the entry created last in a workspace was a Claude Code
     /// thread, by workspace id.
     last_created_by_workspace: HashMap<i64, bool>,
@@ -86,7 +91,7 @@ pub(crate) fn session_id(terminal_id: TerminalId, cx: &App) -> Option<Uuid> {
         .copied()
 }
 
-pub(crate) fn is_claude_code_thread(terminal_id: TerminalId, cx: &App) -> bool {
+pub fn is_claude_code_thread(terminal_id: TerminalId, cx: &App) -> bool {
     session_id(terminal_id, cx).is_some()
 }
 
@@ -109,12 +114,15 @@ pub fn icon_stands_for_title_symbol(terminal_id: TerminalId, symbol: &str, cx: &
     symbol == IDLE_TITLE_SYMBOL && is_claude_code_thread(terminal_id, cx)
 }
 
-/// Makes `terminal_id` a Claude Code thread with a session id of its own.
-pub(crate) fn register(terminal_id: TerminalId, cx: &mut App) {
+/// Makes `terminal_id` a Claude Code thread with a session id of its own. The
+/// session starts with a copy of the conversation in `fork_source`, if any.
+pub(crate) fn register(terminal_id: TerminalId, fork_source: Option<Uuid>, cx: &mut App) {
     update_state(cx, |state| {
-        state
-            .sessions
-            .insert(terminal_id.to_key_string(), Uuid::new_v4());
+        let key = terminal_id.to_key_string();
+        if let Some(fork_source) = fork_source {
+            state.fork_sources.insert(key.clone(), fork_source);
+        }
+        state.sessions.insert(key, Uuid::new_v4());
     });
 }
 
@@ -123,7 +131,9 @@ pub(crate) fn forget(terminal_id: TerminalId, cx: &mut App) {
         return;
     }
     update_state(cx, |state| {
-        state.sessions.remove(&terminal_id.to_key_string());
+        let key = terminal_id.to_key_string();
+        state.sessions.remove(&key);
+        state.fork_sources.remove(&key);
     });
     let fs = <dyn Fs>::global(cx);
     cx.background_spawn(async move {
@@ -415,11 +425,20 @@ impl PickerDelegate for FolderPickerDelegate {
     }
 }
 
+/// The conversation a Claude Code session starts with.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Conversation {
+    New,
+    /// The one Claude Code has saved under the session's own id.
+    Saved,
+    /// A copy of the one saved under another session's id.
+    CopyOf(Uuid),
+}
+
 /// How to start Claude Code in a thread's shell.
 pub(crate) struct ClaudeCodeLaunch {
     session_id: Uuid,
-    /// Whether Claude Code has a conversation under `session_id` to continue.
-    resume: bool,
+    conversation: Conversation,
     /// The project's folders other than the one the session starts in.
     /// Claude Code does not keep these across a resume.
     additional_directories: Vec<PathBuf>,
@@ -431,13 +450,13 @@ impl ClaudeCodeLaunch {
     #[cfg(test)]
     pub(crate) fn new(
         session_id: Uuid,
-        resume: bool,
+        conversation: Conversation,
         additional_directories: &[&str],
         settings_file: impl Into<PathBuf>,
     ) -> Self {
         Self {
             session_id,
-            resume,
+            conversation,
             additional_directories: additional_directories.iter().map(PathBuf::from).collect(),
             settings_file: settings_file.into(),
         }
@@ -447,16 +466,18 @@ impl ClaudeCodeLaunch {
     /// with Claude Code, which closes the thread, but stays when Claude Code
     /// fails, so that its error can be read.
     pub(crate) fn command(&self, shell_kind: ShellKind) -> Result<String> {
-        let session_flag = if self.resume {
-            "--resume"
-        } else {
-            "--session-id"
+        let session_id = self.session_id;
+        let session = match self.conversation {
+            Conversation::New => format!("--session-id {session_id}"),
+            Conversation::Saved => format!("--resume {session_id}"),
+            Conversation::CopyOf(fork_source) => {
+                format!("--resume {fork_source} --fork-session --session-id {session_id}")
+            }
         };
         // Shells can keep a line with a leading space out of their history;
         // fish does by default.
         let mut command = format!(
-            " claude {session_flag} {} --settings {}",
-            self.session_id,
+            " claude {session} --settings {}",
             quote(&self.settings_file, shell_kind)?
         );
         if !self.additional_directories.is_empty() {
@@ -482,16 +503,14 @@ pub(crate) fn launch(
     project: &Project,
     cx: &App,
 ) -> Option<Task<Result<ClaudeCodeLaunch>>> {
-    let first_session_id = session_id(terminal_id, cx)?;
+    let thread_session = ThreadSession::new(terminal_id, cx)?;
     let additional_directories = folders(project, cx)
         .into_iter()
         .filter(|folder| Some(folder.as_path()) != working_directory)
         .collect();
     let fs = project.fs().clone();
     Some(cx.background_spawn(async move {
-        let session_id = reported_session_id(fs.as_ref(), terminal_id)
-            .await?
-            .unwrap_or(first_session_id);
+        let (session_id, conversation) = thread_session.current(fs.clone()).await?;
         let settings_file = hook_settings_file(terminal_id);
         fs.create_dir(&thread_files_directory()).await?;
         fs.atomic_write(
@@ -501,11 +520,69 @@ pub(crate) fn launch(
         .await?;
         Ok(ClaudeCodeLaunch {
             session_id,
-            resume: has_transcript(fs, session_id).await?,
+            conversation,
             additional_directories,
             settings_file,
         })
     }))
+}
+
+/// Works out which session a fork of `terminal_id` copies the conversation of:
+/// none while the thread has no conversation yet. Returns `None` when it is not
+/// a Claude Code thread.
+pub(crate) fn fork_source(
+    terminal_id: TerminalId,
+    project: &Project,
+    cx: &App,
+) -> Option<Task<Result<Option<Uuid>>>> {
+    let thread_session = ThreadSession::new(terminal_id, cx)?;
+    let fs = project.fs().clone();
+    Some(cx.background_spawn(async move {
+        let (session_id, conversation) = thread_session.current(fs).await?;
+        Ok(match conversation {
+            Conversation::New => None,
+            Conversation::Saved => Some(session_id),
+            Conversation::CopyOf(fork_source) => Some(fork_source),
+        })
+    }))
+}
+
+/// What Zed has stored about the session of a thread.
+struct ThreadSession {
+    terminal_id: TerminalId,
+    first_session_id: Uuid,
+    fork_source: Option<Uuid>,
+}
+
+impl ThreadSession {
+    fn new(terminal_id: TerminalId, cx: &App) -> Option<Self> {
+        let state = &cx.try_global::<ClaudeCodeThreads>()?.state;
+        let key = terminal_id.to_key_string();
+        Some(Self {
+            terminal_id,
+            first_session_id: *state.sessions.get(&key)?,
+            fork_source: state.fork_sources.get(&key).copied(),
+        })
+    }
+
+    /// The session the thread's Claude Code was in last, and the conversation
+    /// to start it with.
+    async fn current(&self, fs: Arc<dyn Fs>) -> Result<(Uuid, Conversation)> {
+        let session_id = reported_session_id(fs.as_ref(), self.terminal_id)
+            .await?
+            .unwrap_or(self.first_session_id);
+        let conversation = if has_transcript(fs, session_id).await? {
+            Conversation::Saved
+        } else if let Some(fork_source) = self.fork_source
+            // A fork that was cleared is in a later session, which is empty.
+            && session_id == self.first_session_id
+        {
+            Conversation::CopyOf(fork_source)
+        } else {
+            Conversation::New
+        };
+        Ok((session_id, conversation))
+    }
 }
 
 fn quote(path: &Path, shell_kind: ShellKind) -> Result<String> {
@@ -652,25 +729,41 @@ mod tests {
     use gpui::TestAppContext;
     use serde_json::json;
 
-    fn test_launch(resume: bool, additional_directories: &[&str]) -> ClaudeCodeLaunch {
+    fn test_launch(
+        conversation: Conversation,
+        additional_directories: &[&str],
+    ) -> ClaudeCodeLaunch {
         ClaudeCodeLaunch::new(
             Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60),
-            resume,
+            conversation,
             additional_directories,
             "/zed/thread.settings.json",
         )
     }
 
     #[test]
-    fn test_command_starts_or_resumes_the_session() {
+    fn test_command_starts_the_session_with_its_conversation() {
         assert_eq!(
-            test_launch(false, &[]).command(ShellKind::Fish).unwrap(),
+            test_launch(Conversation::New, &[])
+                .command(ShellKind::Fish)
+                .unwrap(),
             " claude --session-id 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json && exit"
         );
         assert_eq!(
-            test_launch(true, &[]).command(ShellKind::Posix).unwrap(),
+            test_launch(Conversation::Saved, &[])
+                .command(ShellKind::Posix)
+                .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
+             --settings /zed/thread.settings.json && exit"
+        );
+        let fork_source = Uuid::from_u128(0x7d1e5c84_2b3a_4c5d_9e6f_1a2b3c4d5e6f);
+        assert_eq!(
+            test_launch(Conversation::CopyOf(fork_source), &[])
+                .command(ShellKind::Posix)
+                .unwrap(),
+            " claude --resume 7d1e5c84-2b3a-4c5d-9e6f-1a2b3c4d5e6f --fork-session \
+             --session-id 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json && exit"
         );
     }
@@ -678,7 +771,9 @@ mod tests {
     #[test]
     fn test_command_leaves_a_shell_without_and_open() {
         assert_eq!(
-            test_launch(true, &[]).command(ShellKind::Nushell).unwrap(),
+            test_launch(Conversation::Saved, &[])
+                .command(ShellKind::Nushell)
+                .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json"
         );
@@ -687,9 +782,12 @@ mod tests {
     #[test]
     fn test_command_quotes_additional_directories() {
         assert_eq!(
-            test_launch(true, &["/work/api", "/work/my notes", "/work/it's"])
-                .command(ShellKind::Fish)
-                .unwrap(),
+            test_launch(
+                Conversation::Saved,
+                &["/work/api", "/work/my notes", "/work/it's"]
+            )
+            .command(ShellKind::Fish)
+            .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json \
              --add-dir /work/api '/work/my notes' \"/work/it's\" && exit"
@@ -885,8 +983,8 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             <dyn Fs>::set_global(fs.clone(), cx);
             init(cx);
-            register(terminal_id, cx);
-            register(other_terminal_id, cx);
+            register(terminal_id, None, cx);
+            register(other_terminal_id, None, cx);
             forget(terminal_id, cx);
         });
         cx.run_until_parked();
@@ -903,7 +1001,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             init(cx);
-            register(claude_code_terminal_id, cx);
+            register(claude_code_terminal_id, None, cx);
 
             assert!(icon_stands_for_title_symbol(
                 claude_code_terminal_id,
@@ -925,6 +1023,7 @@ mod tests {
     async fn test_state_survives_a_restart(cx: &mut TestAppContext) {
         let kept = TerminalId::new();
         let closed = TerminalId::new();
+        let fork_source = Uuid::new_v4();
         let workspace = WorkspaceId::from_i64(1);
         let other_workspace = WorkspaceId::from_i64(2);
         let new_workspace = WorkspaceId::from_i64(3);
@@ -933,8 +1032,8 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             <dyn Fs>::set_global(fs, cx);
             init(cx);
-            register(kept, cx);
-            register(closed, cx);
+            register(kept, Some(fork_source), cx);
+            register(closed, Some(fork_source), cx);
             forget(closed, cx);
             set_last_created(Some(other_workspace), false, cx);
             set_last_created(Some(workspace), true, cx);
@@ -946,6 +1045,10 @@ mod tests {
         cx.update(|cx| {
             init(cx);
             assert_eq!(session_id(kept, cx), session);
+            assert_eq!(
+                cx.global::<ClaudeCodeThreads>().state.fork_sources,
+                HashMap::from_iter([(kept.to_key_string(), fork_source)])
+            );
             assert!(!is_claude_code_thread(closed, cx));
             assert!(last_created_in_workspace(workspace, cx));
             assert!(!last_created_in_workspace(other_workspace, cx));

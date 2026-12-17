@@ -2199,7 +2199,7 @@ impl AgentPanel {
         let folders = crate::claude_code_thread::folders(self.project.read(cx), cx);
         if folders.len() < 2 {
             let working_directory = self.terminal_working_directory(workspace, cx);
-            self.spawn_claude_code_thread(terminal_id, working_directory, source, window, cx);
+            self.spawn_claude_code_thread(terminal_id, None, working_directory, source, window, cx);
             return;
         }
 
@@ -2212,24 +2212,96 @@ impl AgentPanel {
             let picked_folder = picked_folder.await;
             this.update_in(cx, |this, window, cx| match picked_folder {
                 Some(folder) => {
-                    this.spawn_claude_code_thread(terminal_id, Some(folder), source, window, cx);
+                    this.spawn_claude_code_thread(
+                        terminal_id,
+                        None,
+                        Some(folder),
+                        source,
+                        window,
+                        cx,
+                    );
                 }
-                None => {
-                    if this.pending_terminal_spawn == Some(terminal_id) {
-                        this.pending_terminal_spawn = None;
-                        if this.is_active {
-                            this.ensure_thread_initialized(window, cx);
-                        }
-                    }
+                None => this.cancel_terminal_spawn(terminal_id, window, cx),
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// Starts a Claude Code thread with a copy of the conversation in
+    /// `original`, in the same folder.
+    pub fn fork_claude_code_thread(
+        &mut self,
+        original: &TerminalThreadMetadata,
+        workspace: Option<&Workspace>,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_claude_code_thread(cx) {
+            return;
+        }
+        let Some(fork_source) =
+            crate::claude_code_thread::fork_source(original.terminal_id, self.project.read(cx), cx)
+        else {
+            return;
+        };
+        let working_directory = self.terminal_restore_working_directory(original, workspace, cx);
+        let terminal_id = TerminalId::new();
+        self.pending_terminal_spawn = Some(terminal_id);
+        cx.spawn_in(window, async move |this, cx| {
+            let fork_source = fork_source.await;
+            this.update_in(cx, |this, window, cx| match fork_source {
+                Ok(fork_source) => this.spawn_claude_code_thread(
+                    terminal_id,
+                    fork_source,
+                    working_directory,
+                    source,
+                    window,
+                    cx,
+                ),
+                Err(error) => {
+                    this.show_claude_code_error(error, cx);
+                    this.cancel_terminal_spawn(terminal_id, window, cx);
                 }
             })
         })
         .detach_and_log_err(cx);
     }
 
+    fn fork_active_claude_code_thread(
+        &mut self,
+        _: &crate::ForkClaudeCodeThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(active) = self
+            .active_terminal_id()
+            .and_then(|terminal_id| self.terminal_metadata(terminal_id, cx))
+        else {
+            return;
+        };
+        self.fork_claude_code_thread(&active, None, AgentThreadSource::AgentPanel, window, cx);
+    }
+
+    /// Gives up on a terminal that `pending_terminal_spawn` announced.
+    fn cancel_terminal_spawn(
+        &mut self,
+        terminal_id: TerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_terminal_spawn == Some(terminal_id) {
+            self.pending_terminal_spawn = None;
+            if self.is_active {
+                self.ensure_thread_initialized(window, cx);
+            }
+        }
+    }
+
     fn spawn_claude_code_thread(
         &mut self,
         terminal_id: TerminalId,
+        fork_source: Option<uuid::Uuid>,
         working_directory: Option<PathBuf>,
         source: AgentThreadSource,
         window: &mut Window,
@@ -2237,7 +2309,7 @@ impl AgentPanel {
     ) {
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
         self.set_last_created_claude_code_thread(true, cx);
-        crate::claude_code_thread::register(terminal_id, cx);
+        crate::claude_code_thread::register(terminal_id, fork_source, cx);
         self.spawn_terminal(
             terminal_id,
             working_directory,
@@ -2257,6 +2329,13 @@ impl AgentPanel {
     // this machine.
     pub fn supports_claude_code_thread(&self, cx: &App) -> bool {
         self.supports_terminal(cx) && self.project.read(cx).is_local()
+    }
+
+    fn is_showing_claude_code_thread(&self, cx: &App) -> bool {
+        matches!(self.visible_surface(), VisibleSurface::Terminal(_))
+            && self.active_terminal_id().is_some_and(|terminal_id| {
+                crate::claude_code_thread::is_claude_code_thread(terminal_id, cx)
+            })
     }
 
     pub fn should_create_claude_code_thread_for_new_entry(&self, cx: &App) -> bool {
@@ -2430,14 +2509,18 @@ impl AgentPanel {
         match launch.and_then(|launch| launch.command(shell_kind)) {
             Ok(command) => Some(command),
             Err(error) => {
-                let error = error.context("failed to start Claude Code");
-                log::error!("{error:#}");
-                self.workspace
-                    .update(cx, |workspace, cx| workspace.show_error(error, cx))
-                    .log_err();
+                self.show_claude_code_error(error, cx);
                 None
             }
         }
+    }
+
+    fn show_claude_code_error(&self, error: anyhow::Error, cx: &mut Context<Self>) {
+        let error = error.context("failed to start Claude Code");
+        log::error!("{error:#}");
+        self.workspace
+            .update(cx, |workspace, cx| workspace.show_error(error, cx))
+            .log_err();
     }
 
     fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
@@ -6180,10 +6263,7 @@ impl AgentPanel {
         let supports_terminal = self.supports_terminal(cx);
         let supports_claude_code_thread = self.supports_claude_code_thread(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
-        let showing_claude_code_thread = showing_terminal
-            && self.active_terminal_id().is_some_and(|terminal_id| {
-                crate::claude_code_thread::is_claude_code_thread(terminal_id, cx)
-            });
+        let showing_claude_code_thread = self.is_showing_claude_code_thread(cx);
         let showing_plain_terminal = showing_terminal && !showing_claude_code_thread;
 
         let (selected_agent_custom_icon, selected_agent_label) = if showing_claude_code_thread {
@@ -6969,6 +7049,9 @@ impl Render for AgentPanel {
                     this.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
                 }),
             )
+            .when(self.is_showing_claude_code_thread(cx), |this| {
+                this.on_action(cx.listener(Self::fork_active_claude_code_thread))
+            })
             .on_action(cx.listener(|this, _: &RenameSelectedThread, window, cx| {
                 let Some(terminal_id) = this.active_terminal_id() else {
                     return;
@@ -7352,6 +7435,7 @@ impl AgentPanel {
 mod tests {
     use super::*;
     use crate::NewWorktreeBranchTarget;
+    use crate::claude_code_thread::Conversation;
     use crate::conversation_view::tests::{StubAgentServer, init_test};
     use crate::test_support::{
         active_session_id, active_thread_id, open_thread_with_connection,
@@ -8400,21 +8484,24 @@ mod tests {
             .collect()
     }
 
+    fn first_session_id(terminal_id: TerminalId, cx: &mut VisualTestContext) -> uuid::Uuid {
+        cx.update(|_, cx| crate::claude_code_thread::session_id(terminal_id, cx))
+            .expect("the thread should have a Claude Code session")
+    }
+
     fn claude_code_line(
         panel: &Entity<AgentPanel>,
         terminal_id: TerminalId,
-        resume: bool,
+        conversation: Conversation,
         additional_directories: &[&str],
         cx: &mut VisualTestContext,
     ) -> String {
-        let session_id = cx
-            .update(|_, cx| crate::claude_code_thread::session_id(terminal_id, cx))
-            .expect("the thread should have a Claude Code session");
+        let session_id = first_session_id(terminal_id, cx);
         claude_code_line_for_session(
             panel,
             terminal_id,
             session_id,
-            resume,
+            conversation,
             additional_directories,
             cx,
         )
@@ -8424,7 +8511,7 @@ mod tests {
         panel: &Entity<AgentPanel>,
         terminal_id: TerminalId,
         session_id: uuid::Uuid,
-        resume: bool,
+        conversation: Conversation,
         additional_directories: &[&str],
         cx: &mut VisualTestContext,
     ) -> String {
@@ -8441,7 +8528,7 @@ mod tests {
         });
         let command = crate::claude_code_thread::ClaudeCodeLaunch::new(
             session_id,
-            resume,
+            conversation,
             additional_directories,
             crate::claude_code_thread::hook_settings_file(terminal_id),
         )
@@ -8487,7 +8574,13 @@ mod tests {
             .expect("the Claude Code thread should be active");
         assert_eq!(
             typed_into_terminal(&panel, terminal_id, &mut cx),
-            vec![claude_code_line(&panel, terminal_id, false, &[], &mut cx)],
+            vec![claude_code_line(
+                &panel,
+                terminal_id,
+                Conversation::New,
+                &[],
+                &mut cx
+            )],
             "a new session is started, in place of the init command"
         );
 
@@ -8620,7 +8713,7 @@ mod tests {
             vec![claude_code_line(
                 &panel,
                 terminal_id,
-                false,
+                Conversation::New,
                 &["/project"],
                 &mut cx
             )],
@@ -8671,7 +8764,7 @@ mod tests {
                 moved_terminal_id,
                 cleared_terminal_id,
             ] {
-                crate::claude_code_thread::register(terminal_id, cx);
+                crate::claude_code_thread::register(terminal_id, None, cx);
             }
             [unused_terminal_id, used_terminal_id].map(|terminal_id| {
                 crate::claude_code_thread::session_id(terminal_id, cx)
@@ -8705,11 +8798,11 @@ mod tests {
             .await;
         }
 
-        for (terminal_id, session_id, resume) in [
-            (unused_terminal_id, unused_session_id, false),
-            (used_terminal_id, used_session_id, true),
-            (moved_terminal_id, moved_session_id, true),
-            (cleared_terminal_id, cleared_session_id, false),
+        for (terminal_id, session_id, conversation) in [
+            (unused_terminal_id, unused_session_id, Conversation::New),
+            (used_terminal_id, used_session_id, Conversation::Saved),
+            (moved_terminal_id, moved_session_id, Conversation::Saved),
+            (cleared_terminal_id, cleared_session_id, Conversation::New),
         ] {
             spawn_next_terminal_without_shell(&panel, &mut cx);
             panel.update_in(&mut cx, |panel, window, cx| {
@@ -8729,14 +8822,174 @@ mod tests {
                     &panel,
                     terminal_id,
                     session_id,
-                    resume,
+                    conversation,
                     &["/other"],
                     &mut cx
                 )],
                 "the session Claude Code reported last is resumed, if it has a transcript \
-                 (resume: {resume})"
+                 ({conversation:?})"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_fork_claude_code_thread(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        add_project_folder(&panel, "/other", &mut cx).await;
+        let fs = panel.read_with(&cx, |panel, _| panel.fs.as_fake());
+        let transcripts = crate::claude_code_thread::transcripts_directory().join("-other");
+        fs.insert_tree(&transcripts, json!({})).await;
+        let save_transcript = |session_id: uuid::Uuid| {
+            fs.insert_file(transcripts.join(format!("{session_id}.jsonl")), Vec::new())
+        };
+        let report_session = |terminal_id: TerminalId, session_id: uuid::Uuid| {
+            fs.atomic_write(
+                crate::claude_code_thread::session_report_file(terminal_id),
+                json!({ "session_id": session_id }).to_string(),
+            )
+        };
+        let metadata = |terminal_id: TerminalId| TerminalThreadMetadata {
+            terminal_id,
+            title: "Fix the build".into(),
+            custom_title: None,
+            created_at: Utc::now(),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[
+                PathBuf::from("/project"),
+                PathBuf::from("/other"),
+            ])),
+            remote_connection: None,
+            working_directory: Some(PathBuf::from("/other")),
+        };
+        let fork = |forked: TerminalId, cx: &mut VisualTestContext| {
+            spawn_next_terminal_without_shell(&panel, cx);
+            panel.update_in(cx, |panel, window, cx| {
+                let source = AgentThreadSource::AgentPanel;
+                panel.fork_claude_code_thread(&metadata(forked), None, source, window, cx);
+            });
+            cx.run_until_parked();
+            let fork = panel
+                .read_with(cx, |panel, _| panel.active_terminal_id())
+                .expect("the fork should be active");
+            assert_ne!(fork, forked);
+            fork
+        };
+        let restore = |terminal_id: TerminalId, cx: &mut VisualTestContext| {
+            spawn_next_terminal_without_shell(&panel, cx);
+            panel.update_in(cx, |panel, window, cx| {
+                let source = AgentThreadSource::AgentPanel;
+                // Unlike closing the thread, this keeps what is stored about it.
+                panel.terminals.remove(&terminal_id);
+                panel.restore_terminal(metadata(terminal_id), true, source, None, window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let assert_started_with = |terminal_id: TerminalId,
+                                   session_id: uuid::Uuid,
+                                   conversation: Conversation,
+                                   cx: &mut VisualTestContext| {
+            assert_eq!(
+                typed_into_terminal(&panel, terminal_id, cx),
+                vec![claude_code_line_for_session(
+                    &panel,
+                    terminal_id,
+                    session_id,
+                    conversation,
+                    &["/project"],
+                    cx
+                )]
+            );
+        };
+
+        let original = TerminalId::new();
+        cx.update(|_, cx| crate::claude_code_thread::register(original, None, cx));
+        let fork_of_nothing = fork(original, &mut cx);
+        let session = first_session_id(fork_of_nothing, &mut cx);
+        assert_started_with(fork_of_nothing, session, Conversation::New, &mut cx);
+
+        let current_session = uuid::Uuid::new_v4();
+        save_transcript(first_session_id(original, &mut cx)).await;
+        save_transcript(current_session).await;
+        report_session(original, current_session)
+            .await
+            .expect("the session report should be written");
+        let first_fork = fork(original, &mut cx);
+        let first_fork_session = first_session_id(first_fork, &mut cx);
+        let copy = Conversation::CopyOf(current_session);
+        assert_started_with(first_fork, first_fork_session, copy, &mut cx);
+
+        // Claude Code has saved nothing for the fork yet.
+        restore(first_fork, &mut cx);
+        assert_started_with(first_fork, first_fork_session, copy, &mut cx);
+        let fork_of_fork = fork(first_fork, &mut cx);
+        let session = first_session_id(fork_of_fork, &mut cx);
+        assert_started_with(fork_of_fork, session, copy, &mut cx);
+
+        save_transcript(first_fork_session).await;
+        restore(first_fork, &mut cx);
+        assert_started_with(first_fork, first_fork_session, Conversation::Saved, &mut cx);
+
+        let cleared_session = uuid::Uuid::new_v4();
+        report_session(first_fork, cleared_session)
+            .await
+            .expect("the session report should be written");
+        restore(first_fork, &mut cx);
+        assert_started_with(first_fork, cleared_session, Conversation::New, &mut cx);
+    }
+
+    #[gpui::test]
+    async fn test_fork_action_is_for_claude_code_threads(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let start_thread_and_fork_it = |claude_code: bool, cx: &mut VisualTestContext| {
+            spawn_next_terminal_without_shell(&panel, cx);
+            panel.update_in(cx, |panel, window, cx| {
+                let source = AgentThreadSource::AgentPanel;
+                if claude_code {
+                    panel.new_claude_code_thread(None, source, window, cx);
+                } else {
+                    panel.new_terminal(None, source, window, cx);
+                }
+            });
+            cx.run_until_parked();
+            let threads = panel.read_with(cx, |panel, _| panel.terminals.len());
+            spawn_next_terminal_without_shell(&panel, cx);
+            cx.dispatch_action(crate::ForkClaudeCodeThread);
+            cx.run_until_parked();
+            panel.read_with(cx, |panel, _| panel.terminals.len()) - threads
+        };
+
+        assert_eq!(start_thread_and_fork_it(false, &mut cx), 0);
+        assert_eq!(start_thread_and_fork_it(true, &mut cx), 1);
+    }
+
+    #[gpui::test]
+    async fn test_failed_fork_leaves_the_panel_usable(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        spawn_next_terminal_without_shell(&panel, &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+        let original = panel
+            .read_with(&cx, |panel, _| panel.active_terminal_id())
+            .expect("the Claude Code thread should be active");
+        panel
+            .read_with(&cx, |panel, _| panel.fs.as_fake())
+            .atomic_write(
+                crate::claude_code_thread::session_report_file(original),
+                "not a session report".to_string(),
+            )
+            .await
+            .expect("the session report should be written");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.fork_active_claude_code_thread(&crate::ForkClaudeCodeThread, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.terminals.len(), 1);
+            assert_eq!(panel.active_terminal_id(), Some(original));
+            assert_eq!(panel.pending_terminal_spawn, None);
+        });
     }
 
     #[gpui::test]
