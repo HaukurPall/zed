@@ -184,7 +184,7 @@ struct Renderer {
     cursor: Cursor,
     cursor_blinking: bool,
     /// When the running program began holding back its updates. Until it
-    /// ends, the rows copied at the last refresh keep being shown.
+    /// ends or times out, the rows copied at the last refresh keep being shown.
     held_since: Option<Instant>,
     images: ImageIterator<'static>,
     /// The render state's image placements generation as of `placements`.
@@ -194,7 +194,8 @@ struct Renderer {
     textures: HashMap<(u32, u64), Arc<RenderImage>>,
     /// Whether a frame was shown since the last refresh. A hold that starts
     /// then refreshes first, so a program that draws back to back still has
-    /// its latest complete frame shown, at most once per frame Zed draws.
+    /// a complete frame shown for each frame Zed draws: the first it finished
+    /// since the last one shown.
     shown_since_refresh: bool,
 }
 
@@ -519,16 +520,6 @@ pub(super) fn new_term(
         })
         .expect("register pty write callback");
     let renderer = Rc::new(RefCell::new(Renderer::new()));
-    let hold_renderer = renderer.clone();
-    terminal
-        .on_render_hold(move |terminal, held| {
-            let mut renderer = hold_renderer.borrow_mut();
-            if held && renderer.shown_since_refresh {
-                renderer.refresh(terminal);
-            }
-            renderer.held_since = held.then(Instant::now);
-        })
-        .expect("register render hold callback");
     let sink = events.clone();
     terminal
         .on_bell(move |_| sink.send(TerminalBackendEvent::Bell))
@@ -824,6 +815,24 @@ impl PtySender {
     }
 }
 
+/// Lets programs hold back their updates until a frame is complete (mode 2026).
+fn allow_render_holds(term: &mut Term) {
+    let renderer = term.renderer.clone();
+    term.terminal
+        .on_render_hold(move |terminal, held| {
+            // A panic inside a callback aborts the process.
+            let Ok(mut renderer) = renderer.try_borrow_mut() else {
+                log::error!("render hold changed while the renderer was in use");
+                return;
+            };
+            if held && renderer.shown_since_refresh {
+                renderer.refresh(terminal);
+            }
+            renderer.held_since = held.then(Instant::now);
+        })
+        .expect("register render hold callback");
+}
+
 pub(super) fn spawn_event_loop(
     term: Arc<TermLock>,
     events_tx: UnboundedSender<PtyEvent>,
@@ -831,6 +840,9 @@ pub(super) fn spawn_event_loop(
     drain_on_exit: bool,
 ) -> Result<PtySender> {
     let poller = Arc::new(Poller::new().context("failed to create pty poller")?);
+    // Only this loop ends a hold that a program never ends itself, so
+    // terminals without one show every update as it arrives.
+    allow_render_holds(&mut term.lock());
     let (sender, receiver) = mpsc::channel();
     let io_loop = IoLoop {
         term,
@@ -1800,8 +1812,9 @@ impl Renderer {
 
     /// The frame to show: the live screen, or during a render hold the last frame shown.
     fn display_frame(&mut self, terminal: &GhosttyTerminal<'static, 'static>) -> Frame {
+        // An expired hold is ignored here and ended by `expire_render_hold`,
+        // which also ends it in the terminal.
         if self.hold_time_left().is_none() {
-            self.held_since = None;
             self.refresh(terminal);
         }
         self.shown_since_refresh = true;
@@ -3039,22 +3052,27 @@ mod tests {
 
     use super::*;
 
-    fn test_term(
-        cursor_shape: SettingsCursorShape,
-    ) -> (Arc<TermLock>, UnboundedReceiver<PtyEvent>) {
-        let bounds = TerminalBounds::new(
+    /// Ten columns and three rows of cells 10 pixels square.
+    fn test_bounds() -> TerminalBounds {
+        TerminalBounds::new(
             px(10.),
             px(10.),
             bounds(point(px(0.), px(0.)), size(px(100.), px(30.))),
-        );
+        )
+    }
+
+    fn test_term(
+        cursor_shape: SettingsCursorShape,
+    ) -> (Arc<TermLock>, UnboundedReceiver<PtyEvent>) {
         let (events_tx, events_rx) = unbounded();
         let term = new_term(
             &pty_term_config(100, cursor_shape),
-            bounds,
+            test_bounds(),
             events_tx,
             AlternateScroll::On,
             0,
         );
+        allow_render_holds(&mut term.lock());
         (term, events_rx)
     }
 
@@ -3239,6 +3257,42 @@ mod tests {
         term.terminal.vt_write(b"before\x1b[?2026h\rafter ");
         assert_eq!(line_text(&live_frame(&term), 0), "before");
         term.terminal.vt_write(b"\x1b[?2026l");
+        assert_eq!(line_text(&live_frame(&term), 0), "after");
+    }
+
+    #[test]
+    fn shows_updates_at_once_without_an_io_loop() {
+        let (events_tx, _events) = unbounded();
+        let term = new_term(
+            &display_only_term_config(100, SettingsCursorShape::Block),
+            test_bounds(),
+            events_tx,
+            AlternateScroll::On,
+            0,
+        );
+        let mut term = term.lock();
+        term.terminal.vt_write(b"before");
+        live_frame(&term);
+        term.terminal.vt_write(b"\x1b[?2026h\rafter ");
+        assert_eq!(line_text(&live_frame(&term), 0), "after");
+    }
+
+    #[test]
+    fn shows_the_live_screen_once_a_render_hold_expires() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"before\x1b[?2026h\rafter ");
+        assert_eq!(line_text(&live_frame(&term), 0), "before");
+        assert!(!expire_render_hold(&mut term));
+
+        term.renderer.borrow_mut().held_since = Instant::now().checked_sub(RENDER_HOLD_TIMEOUT);
+        assert!(term.renderer.borrow().held_since.is_some());
+        assert_eq!(line_text(&live_frame(&term), 0), "after");
+        // Drawing leaves ending the hold to the IO loop, which also ends it in the terminal.
+        assert!(expire_render_hold(&mut term));
+        assert!(!expire_render_hold(&mut term));
+
+        term.terminal.vt_write(b"\x1b[?2026h\ragain ");
         assert_eq!(line_text(&live_frame(&term), 0), "after");
     }
 
