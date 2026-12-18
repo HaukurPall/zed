@@ -3436,11 +3436,11 @@ impl Terminal {
     }
 
     fn current_working_directory_report(&self) -> Option<&ReportedWorkingDirectory> {
+        let report = self.reported_working_directory.as_ref()?;
         let foreground = self.pid();
-        let shell_in_foreground = self.is_shell(foreground);
-        self.reported_working_directory
-            .as_ref()
-            .filter(|report| report.holds(foreground, shell_in_foreground))
+        report
+            .holds(foreground, self.is_shell(foreground))
+            .then_some(report)
     }
 
     /// Normalizes the command name of the foreground process, if one is known.
