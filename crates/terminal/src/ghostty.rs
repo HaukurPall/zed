@@ -526,7 +526,10 @@ pub(super) fn new_term(
     let sink = events.clone();
     terminal
         .on_title_changed(move |terminal| {
-            let title = terminal.title().expect("read title");
+            let title = match terminal.title() {
+                Ok(title) => title,
+                Err(error) => return log::error!("failed to read terminal title: {error}"),
+            };
             sink.send(if title.is_empty() {
                 TerminalBackendEvent::ResetTitle
             } else {
@@ -643,7 +646,10 @@ pub(super) fn new_term(
     let sink = events.clone();
     terminal
         .on_pwd_changed(move |terminal| {
-            let pwd = terminal.pwd().expect("read working directory");
+            let pwd = match terminal.pwd() {
+                Ok(pwd) => pwd,
+                Err(error) => return log::error!("failed to read working directory: {error}"),
+            };
             if pwd.is_empty() {
                 sink.send(TerminalBackendEvent::WorkingDirectory(None));
             } else if let Some(report) = parse_working_directory_url(pwd) {
