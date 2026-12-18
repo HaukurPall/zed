@@ -223,7 +223,6 @@ pub(super) struct Term {
     selection: Option<TermSelection>,
     /// A cell of the command output the context menu offered to select.
     command_output_anchor: Option<CommandOutputAnchor>,
-    vi_mode: bool,
     cursor_blinking: StdCell<bool>,
     events: EventSink,
     key_encoder: KeyEncoder<'static>,
@@ -697,7 +696,6 @@ pub(super) fn new_term(
         color_scheme,
         selection: None,
         command_output_anchor: None,
-        vi_mode: false,
         cursor_blinking: StdCell::new(false),
         events,
         key_encoder: KeyEncoder::new().expect("create key encoder"),
@@ -1678,9 +1676,10 @@ fn physical_key(key: &str) -> Key {
 
 // --- Vi mode (not supported by this backend yet) ---
 
-pub(super) fn toggle_vi_mode(term: &mut Term) {
-    term.vi_mode = !term.vi_mode;
-}
+/// Without motions and a cursor to move, vi mode would only swallow typing.
+pub(super) const SUPPORTS_VI_MODE: bool = false;
+
+pub(super) fn toggle_vi_mode(_term: &mut Term) {}
 
 pub(super) fn vi_motion(_term: &mut Term, _motion: ViMotion) {}
 
@@ -1722,9 +1721,6 @@ fn modes(term: &Term) -> Modes {
     }
     if is_alt_screen(term) {
         modes.insert(Modes::ALT_SCREEN);
-    }
-    if term.vi_mode {
-        modes.insert(Modes::VI);
     }
     modes
 }
