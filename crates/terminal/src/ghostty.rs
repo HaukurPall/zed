@@ -1146,18 +1146,26 @@ pub(super) fn used_lines(term: &Term) -> usize {
     let cursor_line = cursor_line(term).max(0) as usize;
     let last_occupied_line = (cursor_line + 1..screen_rows(term))
         .rev()
-        .find(|&line| row_has_text(term, line as u32))
+        .find(|&line| row_is_used(term, line as u32))
         .unwrap_or(cursor_line);
     history_rows(term) + last_occupied_line + 1
 }
 
-/// Whether a row of the active screen has any text.
-fn row_has_text(term: &Term, y: u32) -> bool {
+/// Whether a row of the active screen shows anything: text, a style or a background color.
+fn row_is_used(term: &Term, y: u32) -> bool {
     (0..screen_columns(term) as u16).any(|x| {
-        term.terminal
+        let cell = term
+            .terminal
             .grid_ref(GhosttyPoint::Active(PointCoordinate { x, y }))
-            .and_then(|grid_ref| grid_ref.cell()?.has_text())
-            .expect("read cell")
+            .and_then(|grid_ref| grid_ref.cell())
+            .expect("read cell");
+        let cell = CELL_LAYOUT.decode(packed_cell(cell));
+        cell.codepoint != 0
+            || cell.style_id != 0
+            || matches!(
+                cell.content,
+                CellContentTag::BgColorPalette | CellContentTag::BgColorRgb
+            )
     })
 }
 
@@ -1512,7 +1520,16 @@ pub(super) fn selection_text(term: &Term) -> Option<String> {
         .and_then(|formatter| formatter.set_trim(true))
         .and_then(|formatter| formatter.format_alloc(None))
         .expect("format selection");
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // Whole lines include their line break, as in alacritty.
+    if term
+        .selection
+        .as_ref()
+        .is_some_and(|tracked| tracked.selection.ty == SelectionType::Lines)
+    {
+        text.push('\n');
+    }
+    Some(text)
 }
 
 fn selection_range(term: &Term) -> Option<SelectionRange> {
@@ -3322,6 +3339,16 @@ mod tests {
     }
 
     #[test]
+    fn counts_rows_with_only_a_background_as_used() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"text");
+        assert_eq!(used_lines(&term), 1);
+        term.terminal.vt_write(b"\x1b[3;1H\x1b[41m\x1b[K\x1b[H");
+        assert_eq!(used_lines(&term), 3);
+    }
+
+    #[test]
     fn draws_images_in_place_of_their_placeholder_cells() {
         let (term, _events) = test_term(SettingsCursorShape::Block);
         let mut term = term.lock();
@@ -3486,6 +3513,14 @@ mod tests {
             selection_range(&term).map(|range| (range.start, range.end)),
             Some((Point::new(2, 0), Point::new(2, 9)))
         );
+
+        select(
+            &mut term,
+            SelectionType::Lines,
+            Point::new(0, 3),
+            Point::new(0, 3),
+        );
+        assert_eq!(selection_text(&term).as_deref(), Some("foo bar\n"));
     }
 
     #[test]
