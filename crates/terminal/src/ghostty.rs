@@ -2279,6 +2279,10 @@ fn packed_cell(cell: libghostty_vt::screen::Cell) -> u64 {
     unsafe { std::mem::transmute::<libghostty_vt::screen::Cell, u64>(cell) }
 }
 
+/// Programs print this in the cells a kitty graphics image covers. It and its
+/// combining marks say which part of the image goes there, and are not text.
+const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
+
 /// Copies one row out of libghostty's render state.
 fn read_row(
     terminal: &GhosttyTerminal<'static, 'static>,
@@ -2330,6 +2334,10 @@ fn read_row(
             CellContentTag::BgColorRgb => {
                 data.bg = Color::Spec(layout.rgb(packed));
             }
+        }
+        if data.character == IMAGE_PLACEHOLDER {
+            data.character = ' ';
+            zerowidth = None;
         }
         data.flags
             .set(CellFlags::WIDE_CHAR_SPACER, wide == CellWide::SpacerTail);
@@ -3244,6 +3252,30 @@ mod tests {
         assert_eq!(line_text(&frame, 0), "ok");
         // Control characters are dropped rather than acted on.
         assert_eq!(line_text(&frame, 1), "a[2Jbc");
+    }
+
+    #[test]
+    fn draws_images_in_place_of_their_placeholder_cells() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        // A 2x2 RGBA image shown where a placeholder cell names it by its color.
+        term.terminal.vt_write(
+            "\x1b_Ga=T,U=1,f=32,s=2,v=2,i=7,c=1,r=1;/wAA/wD/AP8AAP///////w==\x1b\\\
+             \x1b[38;5;7m\u{10EEEE}\u{305}\u{305}\x1b[39mx"
+                .as_bytes(),
+        );
+        let frame = live_frame(&term);
+        assert_eq!(line_text(&frame, 0), " x");
+        let placeholder = frame
+            .cells
+            .iter()
+            .find(|cell| cell.point == Point::new(0, 0))
+            .expect("first cell");
+        assert_eq!(placeholder.zerowidth(), None);
+        let [image] = frame.images.as_slice() else {
+            panic!("expected one image, got {}", frame.images.len());
+        };
+        assert_eq!(image.bounds.origin, point(0., 0.));
     }
 
     #[test]
