@@ -2312,6 +2312,9 @@ fn read_row(
     let mut graphemes = Vec::new();
     // Style ids are only unique within a page, and a row never spans pages.
     let mut styles: Vec<(u16, CellStyle)> = Vec::new();
+    // Neighboring cells mostly carry the same link, and then share its text.
+    let mut uri_buffer = Vec::new();
+    let mut link: Option<Hyperlink> = None;
     // Moved only to the few cells whose raw value isn't enough, since each move is an FFI call.
     let mut cell = cells.update(row).expect("iterate cells");
     for (raw, column) in raw_cells.zip(0..) {
@@ -2386,7 +2389,11 @@ fn read_row(
                     y: viewport_row,
                 }))
                 .expect("resolve visible cell");
-            hyperlink_uri(&grid_ref).map(|uri| Hyperlink::new(None::<String>, uri))
+            let uri = hyperlink_uri(&grid_ref, &mut uri_buffer);
+            if uri.as_deref() != link.as_ref().map(Hyperlink::uri) {
+                link = uri.map(|uri| Hyperlink::new(None::<String>, uri.into_owned()));
+            }
+            link.clone()
         } else {
             None
         };
@@ -2684,7 +2691,7 @@ fn line_text(term: &Term, point: Point) -> LineText {
         text: String::new(),
         chars: Vec::new(),
     };
-    let mut graphemes = ['\0'; 16];
+    let mut graphemes = vec!['\0'; 16];
     for y in first..=last {
         for x in 0..columns {
             let grid_ref = term
@@ -2702,7 +2709,14 @@ fn line_text(term: &Term, point: Point) -> LineText {
                 end.column += 1;
             }
             line.chars.push((line.text.len(), start, end));
-            let len = grid_ref.graphemes(&mut graphemes).unwrap_or(0);
+            let len = match grid_ref.graphemes(&mut graphemes) {
+                Err(libghostty_vt::Error::OutOfSpace { required }) => {
+                    graphemes.resize(required, '\0');
+                    grid_ref.graphemes(&mut graphemes)
+                }
+                result => result,
+            }
+            .expect("read graphemes");
             match graphemes[..len].first() {
                 None | Some('\t') => line.text.push(' '),
                 Some(_) => line.text.extend(&graphemes[..len]),
@@ -2712,35 +2726,31 @@ fn line_text(term: &Term, point: Point) -> LineText {
     line
 }
 
-fn hyperlink_uri(grid_ref: &GridRef<'_>) -> Option<String> {
-    if !grid_ref
-        .cell()
-        .and_then(|cell| cell.has_hyperlink())
-        .expect("read cell hyperlink")
-    {
-        return None;
-    }
-    let mut uri = vec![0; 2048];
-    let len = loop {
-        match grid_ref.hyperlink_uri(&mut uri) {
-            Ok(len) => break len,
-            Err(libghostty_vt::Error::OutOfSpace { required }) => uri.resize(required, 0),
-            Err(error) => panic!("read hyperlink uri: {error}"),
+/// The URI of the cell's OSC 8 link, read into `buffer`; `None` without a link.
+fn hyperlink_uri<'a>(grid_ref: &GridRef<'_>, buffer: &'a mut Vec<u8>) -> Option<Cow<'a, str>> {
+    let len = match grid_ref.hyperlink_uri(buffer) {
+        Err(libghostty_vt::Error::OutOfSpace { required }) => {
+            buffer.resize(required, 0);
+            grid_ref.hyperlink_uri(buffer)
         }
-    };
-    (len > 0).then(|| String::from_utf8_lossy(&uri[..len]).into_owned())
+        result => result,
+    }
+    .expect("read hyperlink");
+    (len > 0).then(|| String::from_utf8_lossy(&buffer[..len]))
 }
 
 /// The OSC 8 link at `point`, spanning the neighboring cells that carry the same link.
 fn osc8_hyperlink(term: &Term, point: Point) -> Option<(String, Range)> {
-    let uri_at = |point| {
+    let mut buffer = Vec::new();
+    let mut uri_at = |point| {
         let grid_ref = term.terminal.grid_ref(screen_point(term, point)).ok()?;
-        hyperlink_uri(&grid_ref)
+        hyperlink_uri(&grid_ref, &mut buffer).map(Cow::into_owned)
     };
     let uri = uri_at(point)?;
     let line = line_text(term, point);
     let index = line.char_index_at(point)?;
-    let same_link = |&(_, start, _): &(usize, Point, Point)| uri_at(start).as_ref() == Some(&uri);
+    let mut same_link =
+        |&(_, start, _): &(usize, Point, Point)| uri_at(start).as_ref() == Some(&uri);
     let first = line.chars[..index]
         .iter()
         .rposition(|char| !same_link(char))
