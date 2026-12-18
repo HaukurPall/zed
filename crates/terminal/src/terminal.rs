@@ -1235,6 +1235,7 @@ impl TerminalBuilder {
             has_prompt_marks: false,
             running_command: None,
             failed_command: None,
+            focused: false,
             scroll_px: px(0.),
             next_link_id: 0,
             selection_phase: SelectionPhase::Ended,
@@ -1532,6 +1533,7 @@ impl TerminalBuilder {
                 has_prompt_marks: false,
                 running_command: None,
                 failed_command: None,
+                focused: false,
                 scroll_px: px(0.),
                 next_link_id: 0,
                 selection_phase: SelectionPhase::Ended,
@@ -1752,6 +1754,8 @@ pub struct Terminal {
     running_command: Option<String>,
     /// The shell's last failed command, until the user has seen it.
     failed_command: Option<FailedCommand>,
+    /// Whether a view that takes input for the terminal has focus.
+    focused: bool,
     title_override: Option<String>,
     scroll_px: Pixels,
     next_link_id: usize,
@@ -1952,8 +1956,10 @@ impl Terminal {
             TerminalBackendEvent::CommandEnd(exit_code) => {
                 self.note_prompt_mark();
                 // Shells also end a prompt where no command ran, with the last command's code.
+                // A failure in the focused terminal happened in front of the user.
                 if let Some(command) = self.running_command.take()
                     && let Some(exit_code) = exit_code.filter(|&exit_code| exit_code != 0)
+                    && !self.focused
                 {
                     self.failed_command = Some(FailedCommand { command, exit_code });
                     cx.emit(Event::StatusChanged);
@@ -2964,13 +2970,15 @@ impl Terminal {
         last_non_empty_lines(&terminal, n)
     }
 
-    pub fn focus_in(&self) {
+    pub fn focus_in(&mut self) {
+        self.focused = true;
         if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[I".as_bytes());
         }
     }
 
     pub fn focus_out(&mut self) {
+        self.focused = false;
         if self.last_content.mode.contains(Modes::FOCUS_IN_OUT) {
             self.write_to_pty("\x1b[O".as_bytes());
         }
@@ -6926,6 +6934,29 @@ mod tests {
             terminal.process_event(TerminalBackendEvent::CommandStart("sleep".to_owned()), cx);
             terminal.process_event(TerminalBackendEvent::CommandEnd(None), cx);
             assert_eq!(terminal.status(), None);
+        });
+    }
+
+    #[cfg(feature = "ghostty")]
+    #[gpui::test]
+    async fn test_failed_commands_are_marked_only_while_unfocused(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        terminal.update(cx, |terminal, cx| {
+            let fail = |terminal: &mut Terminal, cx: &mut Context<Terminal>| {
+                terminal.process_event(TerminalBackendEvent::CommandStart("false".to_owned()), cx);
+                terminal.process_event(TerminalBackendEvent::CommandEnd(Some(1)), cx);
+            };
+
+            terminal.focus_in();
+            fail(terminal, cx);
+            assert_eq!(terminal.status(), None);
+
+            terminal.focus_out();
+            fail(terminal, cx);
+            assert!(matches!(
+                terminal.status(),
+                Some(TerminalStatus::CommandFailed(_))
+            ));
         });
     }
 
