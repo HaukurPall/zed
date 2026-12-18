@@ -31,15 +31,12 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{Bounds, Keystroke, RenderImage, point, size};
 use libghostty_vt::{
     Terminal as GhosttyTerminal,
-    alloc::{Allocator, Bytes},
     fmt::Formatter,
     key::{
         Action as KeyAction, Encoder as KeyEncoder, Event as KeyEvent, Key, Mods as KeyMods,
         OptionAsAlt,
     },
-    kitty::graphics::{
-        self, DecodePng, DecodedImage, Image as KittyImage, ImageFormat as KittyImageFormat,
-    },
+    kitty::graphics::{self, Image as KittyImage, ImageFormat as KittyImageFormat},
     render::{
         CellIterator, CursorVisualStyle, Dirty, ImageIterator, ImageLayer, ImageProtocol,
         RenderState, RowId, RowIteration, RowIterator, Snapshot,
@@ -487,7 +484,7 @@ pub(super) fn new_term(
     static PNG_DECODER: Once = Once::new();
     PNG_DECODER.call_once(|| {
         // SAFETY: no other thread uses libghostty before the first terminal exists.
-        unsafe { graphics::set_png_decoder(Some(Box::new(PngDecoder))) }
+        unsafe { graphics::set_png_decoder(Some(Box::new(graphics::RustPngDecoder::new()))) }
             .expect("install PNG decoder");
     });
     let events = EventSink {
@@ -2045,41 +2042,6 @@ fn render_image(image: &KittyImage<'_>) -> Option<RenderImage> {
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 
-/// libghostty's largest kitty graphics image side, in pixels.
-const MAX_IMAGE_SIDE: u32 = 10_000;
-
-/// libghostty's largest decoded kitty graphics image.
-const MAX_IMAGE_BYTES: u64 = 400 * 1024 * 1024;
-
-/// Decodes PNG images that programs send, with the decoder GPUI uses.
-struct PngDecoder;
-
-impl DecodePng for PngDecoder {
-    fn decode_png<'alloc>(
-        &mut self,
-        alloc: &'alloc Allocator<'_>,
-        data: &[u8],
-    ) -> Option<DecodedImage<'alloc>> {
-        // libghostty rejects larger images, so don't spend memory decoding them.
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_SIDE);
-        limits.max_image_height = Some(MAX_IMAGE_SIDE);
-        limits.max_alloc = Some(MAX_IMAGE_BYTES);
-        let mut reader =
-            image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Png);
-        reader.limits(limits);
-        // A PNG that fails to decode is reported to the program as an error.
-        let image = reader.decode().ok()?.into_rgba8();
-        let mut pixels = Bytes::new_zeroed_with_alloc(alloc, image.as_raw().len()).ok()?;
-        pixels.copy_from_slice(image.as_raw());
-        Some(DecodedImage {
-            width: image.width(),
-            height: image.height(),
-            data: pixels,
-        })
-    }
-}
-
 /// The parts of a libghostty style that Zed draws.
 #[derive(Clone, Copy)]
 struct CellStyle {
@@ -3314,6 +3276,33 @@ mod tests {
         // Images scroll with the text.
         term.terminal.vt_write(b"\x1b[3;1H\n");
         assert_eq!(live_frame(&term).images[0].bounds.origin, point(0., 0.));
+    }
+
+    #[test]
+    fn shows_png_images() {
+        let (term, mut events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        // A 2x1 image with a palette of red and blue.
+        term.terminal.vt_write(
+            b"\x1b_Ga=T,f=100,i=8;\
+              iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAMAAADD/I+4AAAABlBMVEX/AAAAAP9sof2OAAAA\
+              C0lEQVR42mNgYAQAAAQAAizeSK0AAAAASUVORK5CYII=\x1b\\",
+        );
+        let Ok(PtyEvent::Event(TerminalBackendEvent::PtyWrite(reply), _)) = events.try_recv()
+        else {
+            panic!("expected a kitty graphics reply");
+        };
+        assert_eq!(reply, "\x1b_Gi=8;OK\x1b\\");
+
+        let images = live_frame(&term).images;
+        let [image] = images.as_slice() else {
+            panic!("expected one image, got {}", images.len());
+        };
+        assert_eq!(image.source.size, size(2., 1.));
+        assert_eq!(
+            image.image.as_bytes(0).unwrap(),
+            [0, 0, 255, 255, 255, 0, 0, 255]
+        );
     }
 
     #[test]
