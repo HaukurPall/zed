@@ -79,8 +79,11 @@ const PTY_READ_WRITE_TOKEN: usize = 0;
 const PTY_CHILD_EVENT_TOKEN: usize = 1;
 
 const READ_BUFFER_SIZE: usize = 0x10_0000;
-/// Bytes parsed per lock acquisition, so rendering isn't starved during floods.
+/// Bytes parsed before the IO loop turns to input and timers again, so a flood
+/// of output doesn't starve them.
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
+/// Poll events handled per wake-up.
+const POLL_EVENTS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 
 /// Characters that end a word for double-click selection, matching alacritty's.
 const WORD_BOUNDARY_CHARS: &[char] = &[
@@ -894,7 +897,7 @@ impl IoLoop {
         }
 
         let mut buffer = vec![0u8; READ_BUFFER_SIZE];
-        let mut events = Events::with_capacity(NonZeroUsize::new(64).unwrap());
+        let mut events = Events::with_capacity(POLL_EVENTS);
         'io: loop {
             let timeout = self.run_timers();
             events.clear();

@@ -3903,8 +3903,8 @@ fn spawn_task_subprocess(
         let child = child.clone();
         let executor = executor.clone();
         async move {
-            // stdout and stderr are pumped concurrently, each through its own
-            // parser; the shared term mutex serializes grid mutation.
+            // stdout and stderr are pumped concurrently; the shared term mutex
+            // serializes grid mutation.
             type BoxedReader = Box<dyn futures::io::AsyncRead + Unpin + Send>;
             let pump = |reader: Option<BoxedReader>| {
                 let term = term.clone();
@@ -6881,7 +6881,8 @@ mod tests {
         .terminal
     }
 
-    // Only the ghostty backend reports prompt marks.
+    // The status events are `expect(dead_code)` in the default build, so only the
+    // ghostty build can construct them in tests.
     #[cfg(feature = "ghostty")]
     #[gpui::test]
     async fn test_prompt_marks_mark_failed_commands(cx: &mut TestAppContext) {
