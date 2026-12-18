@@ -31,26 +31,33 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::{Bounds, Keystroke, RenderImage, point, size};
 use libghostty_vt::{
     Terminal as GhosttyTerminal,
+    color::{Palette, Rgb as RgbColor},
+    effect::{
+        self, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes,
+        DeviceType, PrimaryDeviceAttributes, ProgramStatusState,
+        ProgressState as GhosttyProgressState, SecondaryDeviceAttributes, SemanticPromptKind,
+    },
     fmt::Formatter,
+    grid_ref::{GridRef, TrackedGridRef},
     key::{
         Action as KeyAction, Encoder as KeyEncoder, Event as KeyEvent, Key, Mods as KeyMods,
         OptionAsAlt,
     },
-    kitty::graphics::{self, Image as KittyImage, ImageFormat as KittyImageFormat},
+    kitty::graphics::{Image as KittyImage, ImageFormat as KittyImageFormat},
+    mode::Mode,
+    point::{Coordinate as PointCoordinate, Point as GhosttyPoint, Space as PointSpace},
     render::{
-        CellIterator, CursorVisualStyle, Dirty, ImageIterator, ImageLayer, ImageProtocol,
-        RenderState, RowId, RowIteration, RowIterator, Snapshot,
+        CellIterator, Dirty, ImageIterator, ImageLayer, ImageProtocol, RenderState, RowId,
+        RowIteration, RowIterator, Snapshot,
     },
-    screen::{CellContentTag, CellWide, GridRef, RowSemanticPrompt, Screen, TrackedGridRef},
+    report::{ColorScheme, SizeReportSize},
+    screen::{CellContentTag, CellWide, RowSemanticPrompt, Screen},
     search::{MatchBuffer, Search as GhosttySearch},
     selection::Selection as GhosttySelection,
-    style::{Palette, RgbColor, Style, StyleColor, Underline},
+    style::{Style, StyleColor, Underline},
+    sys,
     terminal::{
-        ClipboardWriteError, ColorScheme, CompressionActivity, CompressionMode, CompressionResult,
-        ConformanceLevel, CursorStyle, DeviceAttributeFeature, DeviceAttributes, DeviceType, Mode,
-        Point as GhosttyPoint, PointCoordinate, PointSpace, PrimaryDeviceAttributes,
-        ProgramStatusState, ProgressState as GhosttyProgressState, ScrollViewport,
-        SecondaryDeviceAttributes, SemanticPromptKind, SizeReportSize,
+        CompressionActivity, CompressionMode, CompressionResult, CursorStyle, ScrollViewport,
     },
 };
 use parking_lot::{Mutex, MutexGuard};
@@ -188,6 +195,8 @@ struct Renderer {
     /// When the running program began holding back its updates. Until it
     /// ends or times out, the rows copied at the last refresh keep being shown.
     held_since: Option<Instant>,
+    /// Whether a program may hold back its updates at all.
+    holds_allowed: bool,
     images: ImageIterator<'static>,
     /// The render state's image placements generation as of `placements`.
     placements_generation: Option<u64>,
@@ -212,7 +221,7 @@ struct Frame {
 }
 
 pub(super) struct Term {
-    terminal: GhosttyTerminal<'static, 'static>,
+    terminal: GhosttyTerminal<'static>,
     /// Shared with the render hold callback, which captures a frame into it.
     renderer: Rc<RefCell<Renderer>>,
     config: TermConfig,
@@ -233,14 +242,14 @@ pub(super) struct Term {
 struct TermSelection {
     selection: Selection,
     /// Follows the start's cell as output scrolls it.
-    start: TrackedGridRef,
+    start: TrackedGridRef<'static>,
     /// The screen `start` belongs to.
     screen: Screen,
 }
 
 struct CommandOutputAnchor {
     /// Follows the cell as output scrolls it.
-    cell: TrackedGridRef,
+    cell: TrackedGridRef<'static>,
     /// The screen `cell` belongs to.
     screen: Screen,
 }
@@ -363,7 +372,7 @@ pub(super) fn set_theme(term: &mut Term, theme: &Arc<Theme>) {
     {
         let mut report = [0; 16];
         let length = scheme
-            .encode_report(&mut report)
+            .encode(&mut report)
             .expect("encode color scheme report");
         term.events.send(TerminalBackendEvent::PtyWrite(
             String::from_utf8_lossy(&report[..length]).into_owned(),
@@ -441,7 +450,7 @@ fn parse_working_directory_url(url: &[u8]) -> Option<WorkingDirectoryReport> {
 }
 
 /// Writes bytes after aborting any escape sequence a previous writer left unfinished.
-fn write_from_ground(terminal: &mut GhosttyTerminal<'static, 'static>, bytes: &[u8]) {
+fn write_from_ground(terminal: &mut GhosttyTerminal<'static>, bytes: &[u8]) {
     if !terminal.is_vt_ground().expect("read parser state") {
         // CAN cancels the sequence in progress.
         terminal.vt_write(b"\x18");
@@ -449,10 +458,7 @@ fn write_from_ground(terminal: &mut GhosttyTerminal<'static, 'static>, bytes: &[
     terminal.vt_write(bytes);
 }
 
-fn apply_cursor_style(
-    terminal: &mut GhosttyTerminal<'static, 'static>,
-    shape: SettingsCursorShape,
-) {
+fn apply_cursor_style(terminal: &mut GhosttyTerminal<'static>, shape: SettingsCursorShape) {
     let style = match shape {
         SettingsCursorShape::Block => CursorStyle::Block,
         SettingsCursorShape::Underline => CursorStyle::Underline,
@@ -486,8 +492,9 @@ pub(super) fn new_term(
     // before any libghostty call.
     static PNG_DECODER: Once = Once::new();
     PNG_DECODER.call_once(|| {
-        // SAFETY: no other thread uses libghostty before the first terminal exists.
-        unsafe { graphics::set_png_decoder(Some(Box::new(graphics::RustPngDecoder::new()))) }
+        static DECODER: sys::RustPngDecoder = sys::RustPngDecoder::new();
+        sys::PNG_DECODER
+            .install(&DECODER)
             .expect("install PNG decoder");
     });
     let events = EventSink {
@@ -498,7 +505,7 @@ pub(super) fn new_term(
     let mut terminal = GhosttyTerminal::new(columns, rows).expect("create libghostty terminal");
     set_scrollback_limit(&mut terminal, config.scrolling_history);
     terminal
-        .set_kitty_image_storage_limit(KITTY_IMAGE_STORAGE_LIMIT)
+        .set_kitty_image_storage_limit(Some(KITTY_IMAGE_STORAGE_LIMIT))
         .expect("enable kitty graphics");
     apply_cursor_style(&mut terminal, config.cursor_shape);
     terminal.vt_write(RESET_CURSOR_STYLE);
@@ -513,176 +520,18 @@ pub(super) fn new_term(
             .expect("disable alternate scroll");
     }
 
-    let sink = events.clone();
-    terminal
-        .on_pty_write(move |_, data| {
-            sink.send(TerminalBackendEvent::PtyWrite(
-                String::from_utf8_lossy(data).into_owned(),
-            ))
-        })
-        .expect("register pty write callback");
     let renderer = Rc::new(RefCell::new(Renderer::new()));
-    let sink = events.clone();
-    terminal
-        .on_bell(move |_| sink.send(TerminalBackendEvent::Bell))
-        .expect("register bell callback");
-    let sink = events.clone();
-    terminal
-        .on_title_changed(move |terminal| {
-            let title = match terminal.title() {
-                Ok(title) => title,
-                Err(error) => return log::error!("failed to read terminal title: {error}"),
-            };
-            sink.send(if title.is_empty() {
-                TerminalBackendEvent::ResetTitle
-            } else {
-                TerminalBackendEvent::Title(String::from_utf8_lossy(title).into_owned())
-            })
-        })
-        .expect("register title callback");
-    terminal
-        .on_size(|terminal| {
-            Some(SizeReportSize {
-                rows: terminal.rows().ok()?,
-                columns: terminal.cols().ok()?,
-                cell_width: terminal.width_px().ok()? / u32::from(terminal.cols().ok()?.max(1)),
-                cell_height: terminal.height_px().ok()? / u32::from(terminal.rows().ok()?.max(1)),
-            })
-        })
-        .expect("register size callback");
-    terminal
-        .on_device_attributes(|_| {
-            Some(DeviceAttributes {
-                primary: DEVICE_ATTRIBUTES,
-                secondary: SecondaryDeviceAttributes {
-                    device_type: DeviceType::VT220,
-                    firmware_version: 1,
-                    rom_cartridge: 0,
-                },
-                tertiary: Default::default(),
-            })
-        })
-        .expect("register device attributes callback");
-    terminal
-        .on_xtversion(|_| Some("zed"))
-        .expect("register xtversion callback");
     let color_scheme = Rc::new(StdCell::new(None));
-    let scheme = color_scheme.clone();
-    terminal
-        .on_color_scheme(move |_| scheme.get())
-        .expect("register color scheme callback");
-    let sink = events.clone();
-    terminal
-        .on_desktop_notification(move |_, notification| {
-            sink.send(TerminalBackendEvent::DesktopNotification {
-                title: display_text(notification.title()),
-                body: display_text(notification.body()),
-            })
-        })
-        .expect("register desktop notification callback");
-    // The next callbacks ignore states that a newer libghostty may add: a panic
-    // inside a callback aborts the process.
-    let sink = events.clone();
-    terminal
-        .on_progress_report(move |_, report| {
-            let state = match report.state() {
-                Ok(GhosttyProgressState::Remove) => {
-                    return sink.send(TerminalBackendEvent::Progress(None));
-                }
-                Ok(GhosttyProgressState::Set) => ProgressState::Normal,
-                Ok(GhosttyProgressState::Indeterminate) => ProgressState::Indeterminate,
-                Ok(GhosttyProgressState::Error) => ProgressState::Error,
-                Ok(GhosttyProgressState::Pause) => ProgressState::Paused,
-                _ => return,
-            };
-            sink.send(TerminalBackendEvent::Progress(Some(TerminalProgress {
-                state,
-                percent: report.progress(),
-            })))
-        })
-        .expect("register progress report callback");
-    let sink = events.clone();
-    terminal
-        .on_program_status(move |_, report| {
-            let id = String::from_utf8_lossy(report.id()).into_owned();
-            let state = match report.state() {
-                Ok(ProgramStatusState::Idle) => ProgramState::Idle,
-                Ok(ProgramStatusState::Working) => ProgramState::Working,
-                Ok(ProgramStatusState::Done) => ProgramState::Done,
-                Ok(ProgramStatusState::Blocked) => ProgramState::Blocked,
-                Ok(ProgramStatusState::Error) => ProgramState::Error,
-                Ok(ProgramStatusState::Clear) => {
-                    return sink.send(TerminalBackendEvent::ProgramStatusClear(id));
-                }
-                _ => return,
-            };
-            sink.send(TerminalBackendEvent::ProgramStatus(ProgramStatusReport {
-                id,
-                state,
-                progress: report.progress(),
-                app: display_text(report.app()),
-                title: display_text(report.title()),
-                message: display_text(report.message()),
-            }))
-        })
-        .expect("register program status callback");
-    let sink = events.clone();
-    terminal
-        .on_semantic_prompt(move |_, event| match event.kind() {
-            Ok(SemanticPromptKind::PromptStart) => sink.send(TerminalBackendEvent::PromptStart),
-            Ok(SemanticPromptKind::OutputStart) => {
-                let command = event
-                    .command()
-                    .split(u8::is_ascii_whitespace)
-                    .map(display_text)
-                    .filter(|word| !word.is_empty())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                sink.send(TerminalBackendEvent::CommandStart(command));
-            }
-            Ok(SemanticPromptKind::CommandEnd) => {
-                sink.send(TerminalBackendEvent::CommandEnd(event.exit_code()))
-            }
-            _ => {}
-        })
-        .expect("register semantic prompt callback");
-    let sink = events.clone();
-    terminal
-        .on_pwd_changed(move |terminal| {
-            let pwd = match terminal.pwd() {
-                Ok(pwd) => pwd,
-                Err(error) => return log::error!("failed to read working directory: {error}"),
-            };
-            if pwd.is_empty() {
-                sink.send(TerminalBackendEvent::WorkingDirectory(None));
-            } else if let Some(report) = parse_working_directory_url(pwd) {
-                sink.send(TerminalBackendEvent::WorkingDirectory(Some(report)));
-            } else {
-                log::debug!(
-                    "ignoring working directory report {:?}",
-                    String::from_utf8_lossy(pwd)
-                );
-            }
-        })
-        .expect("register working directory callback");
-    if config.clipboard_writes {
-        let sink = events.clone();
-        terminal
-            .on_clipboard_write(move |_, write| {
-                let text = write
-                    .contents()
-                    .find(|content| content.mime == b"text/plain")
-                    .map(|content| String::from_utf8_lossy(content.data).into_owned());
-                match text {
-                    Some(text) => {
-                        sink.send(TerminalBackendEvent::ClipboardStore(text));
-                        write.reply(Ok(()), false);
-                    }
-                    None => write.reply(Err(ClipboardWriteError::Unsupported), false),
-                }
-            })
-            .expect("register clipboard write callback");
-    }
+    register_effects(
+        &mut terminal,
+        EffectHandler {
+            events: events.clone(),
+            renderer: renderer.clone(),
+            color_scheme: color_scheme.clone(),
+        },
+        config.clipboard_writes,
+    )
+    .expect("register terminal effects");
 
     let mut term = Term {
         terminal,
@@ -699,6 +548,260 @@ pub(super) fn new_term(
     };
     resize(&mut term, bounds);
     Arc::new(TermLock(Mutex::new(term)))
+}
+
+/// Answers what the terminal asks of its host. A panic inside a handler
+/// aborts the process, so handlers ignore states that a newer libghostty may add.
+struct EffectHandler {
+    events: EventSink,
+    renderer: Rc<RefCell<Renderer>>,
+    color_scheme: Rc<StdCell<Option<ColorScheme>>>,
+}
+
+fn register_effects(
+    terminal: &mut GhosttyTerminal<'static>,
+    handler: EffectHandler,
+    clipboard_writes: bool,
+) -> Result<()> {
+    let effects = terminal
+        .register_effects(handler)?
+        .with_on_pty_write()?
+        .with_on_bell()?
+        .with_on_title_changed()?
+        .with_on_size()?
+        .with_on_device_attributes()?
+        .with_on_xtversion()?
+        .with_on_color_scheme()?
+        .with_on_desktop_notification()?
+        .with_on_progress_report()?
+        .with_on_program_status()?
+        .with_on_semantic_prompt()?
+        .with_on_pwd_changed()?
+        .with_on_render_hold()?;
+    if clipboard_writes {
+        effects.with_on_clipboard_write()?;
+    }
+    Ok(())
+}
+
+impl effect::OnPtyWrite for EffectHandler {
+    fn on_pty_write<'t>(&mut self, _: &'t GhosttyTerminal<'_>, data: &'t [u8]) {
+        self.events.send(TerminalBackendEvent::PtyWrite(
+            String::from_utf8_lossy(data).into_owned(),
+        ))
+    }
+}
+
+impl effect::OnBell for EffectHandler {
+    fn on_bell(&mut self, _: &GhosttyTerminal<'_>) {
+        self.events.send(TerminalBackendEvent::Bell)
+    }
+}
+
+impl effect::OnTitleChanged for EffectHandler {
+    fn on_title_changed(&mut self, terminal: &GhosttyTerminal<'_>) {
+        let title = match terminal.title() {
+            Ok(title) => title,
+            Err(error) => return log::error!("failed to read terminal title: {error}"),
+        };
+        self.events.send(if title.is_empty() {
+            TerminalBackendEvent::ResetTitle
+        } else {
+            TerminalBackendEvent::Title(String::from_utf8_lossy(title).into_owned())
+        })
+    }
+}
+
+impl effect::OnSize for EffectHandler {
+    fn on_size(&mut self, terminal: &GhosttyTerminal<'_>) -> Option<SizeReportSize> {
+        Some(SizeReportSize {
+            rows: terminal.rows().ok()?,
+            columns: terminal.cols().ok()?,
+            cell_width: terminal.width_px().ok()? / u32::from(terminal.cols().ok()?.max(1)),
+            cell_height: terminal.height_px().ok()? / u32::from(terminal.rows().ok()?.max(1)),
+        })
+    }
+}
+
+impl effect::OnDeviceAttributes for EffectHandler {
+    fn on_device_attributes(&mut self, _: &GhosttyTerminal<'_>) -> Option<DeviceAttributes> {
+        Some(DeviceAttributes {
+            primary: DEVICE_ATTRIBUTES,
+            secondary: SecondaryDeviceAttributes {
+                device_type: DeviceType::VT220,
+                firmware_version: 1,
+                rom_cartridge: 0,
+            },
+            tertiary: Default::default(),
+        })
+    }
+}
+
+impl effect::OnXtversion for EffectHandler {
+    fn on_xtversion<'t>(&mut self, _: &'t GhosttyTerminal<'_>) -> Option<&'t [u8]> {
+        Some(b"zed")
+    }
+}
+
+impl effect::OnColorScheme for EffectHandler {
+    fn on_color_scheme(&mut self, _: &GhosttyTerminal<'_>) -> Option<ColorScheme> {
+        self.color_scheme.get()
+    }
+}
+
+impl effect::OnDesktopNotification for EffectHandler {
+    fn on_desktop_notification<'t>(
+        &mut self,
+        _: &'t GhosttyTerminal<'_>,
+        notification: effect::DesktopNotification<'t>,
+    ) {
+        self.events.send(TerminalBackendEvent::DesktopNotification {
+            title: display_text(notification.title()),
+            body: display_text(notification.body()),
+        })
+    }
+}
+
+impl effect::OnProgressReport for EffectHandler {
+    fn on_progress_report<'t>(
+        &mut self,
+        _: &'t GhosttyTerminal<'_>,
+        report: effect::ProgressReport<'t>,
+    ) {
+        let state = match report.state() {
+            Ok(GhosttyProgressState::Remove) => {
+                return self.events.send(TerminalBackendEvent::Progress(None));
+            }
+            Ok(GhosttyProgressState::Set) => ProgressState::Normal,
+            Ok(GhosttyProgressState::Indeterminate) => ProgressState::Indeterminate,
+            Ok(GhosttyProgressState::Error) => ProgressState::Error,
+            Ok(GhosttyProgressState::Pause) => ProgressState::Paused,
+            _ => return,
+        };
+        self.events
+            .send(TerminalBackendEvent::Progress(Some(TerminalProgress {
+                state,
+                percent: report.progress(),
+            })))
+    }
+}
+
+impl effect::OnProgramStatus for EffectHandler {
+    fn on_program_status<'t>(
+        &mut self,
+        _: &'t GhosttyTerminal<'_>,
+        report: effect::ProgramStatus<'t>,
+    ) {
+        let id = String::from_utf8_lossy(report.id()).into_owned();
+        let state = match report.state() {
+            Ok(ProgramStatusState::Idle) => ProgramState::Idle,
+            Ok(ProgramStatusState::Working) => ProgramState::Working,
+            Ok(ProgramStatusState::Done) => ProgramState::Done,
+            Ok(ProgramStatusState::Blocked) => ProgramState::Blocked,
+            Ok(ProgramStatusState::Error) => ProgramState::Error,
+            Ok(ProgramStatusState::Clear) => {
+                return self
+                    .events
+                    .send(TerminalBackendEvent::ProgramStatusClear(id));
+            }
+            _ => return,
+        };
+        self.events
+            .send(TerminalBackendEvent::ProgramStatus(ProgramStatusReport {
+                id,
+                state,
+                progress: report.progress(),
+                app: display_text(report.app()),
+                title: display_text(report.title()),
+                message: display_text(report.message()),
+            }))
+    }
+}
+
+impl effect::OnSemanticPrompt for EffectHandler {
+    fn on_semantic_prompt<'t>(
+        &mut self,
+        _: &'t GhosttyTerminal<'_>,
+        event: effect::SemanticPrompt<'t>,
+    ) {
+        match event.kind() {
+            Ok(SemanticPromptKind::PromptStart) => {
+                self.events.send(TerminalBackendEvent::PromptStart)
+            }
+            Ok(SemanticPromptKind::OutputStart) => {
+                let command = event
+                    .command()
+                    .split(u8::is_ascii_whitespace)
+                    .map(display_text)
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.events
+                    .send(TerminalBackendEvent::CommandStart(command));
+            }
+            Ok(SemanticPromptKind::CommandEnd) => self
+                .events
+                .send(TerminalBackendEvent::CommandEnd(event.exit_code())),
+            _ => {}
+        }
+    }
+}
+
+impl effect::OnPwdChanged for EffectHandler {
+    fn on_pwd_changed(&mut self, terminal: &GhosttyTerminal<'_>) {
+        let pwd = match terminal.pwd() {
+            Ok(pwd) => pwd,
+            Err(error) => return log::error!("failed to read working directory: {error}"),
+        };
+        if pwd.is_empty() {
+            self.events
+                .send(TerminalBackendEvent::WorkingDirectory(None));
+        } else if let Some(report) = parse_working_directory_url(pwd) {
+            self.events
+                .send(TerminalBackendEvent::WorkingDirectory(Some(report)));
+        } else {
+            log::debug!(
+                "ignoring working directory report {:?}",
+                String::from_utf8_lossy(pwd)
+            );
+        }
+    }
+}
+
+impl effect::OnClipboardWrite for EffectHandler {
+    fn on_clipboard_write<'t>(
+        &mut self,
+        _: &'t GhosttyTerminal<'_>,
+        write: effect::ClipboardWrite<'t>,
+    ) -> effect::Replied {
+        let text = write
+            .contents()
+            .find(|content| content.mime == b"text/plain")
+            .map(|content| String::from_utf8_lossy(content.data).into_owned());
+        match text {
+            Some(text) => {
+                self.events.send(TerminalBackendEvent::ClipboardStore(text));
+                write.reply(Ok(())).finish()
+            }
+            None => write.reply(Err(ClipboardWriteError::Unsupported)).finish(),
+        }
+    }
+}
+
+impl effect::OnRenderHold for EffectHandler {
+    fn on_render_hold(&mut self, terminal: &GhosttyTerminal<'_>, held: bool) {
+        let Ok(mut renderer) = self.renderer.try_borrow_mut() else {
+            log::error!("render hold changed while the renderer was in use");
+            return;
+        };
+        if !renderer.holds_allowed {
+            return;
+        }
+        if held && renderer.shown_since_refresh {
+            renderer.refresh(terminal);
+        }
+        renderer.held_since = held.then(Instant::now);
+    }
 }
 
 fn grid_size(bounds: TerminalBounds) -> (u16, u16) {
@@ -825,20 +928,7 @@ impl PtySender {
 
 /// Lets programs hold back their updates until a frame is complete (mode 2026).
 fn allow_render_holds(term: &mut Term) {
-    let renderer = term.renderer.clone();
-    term.terminal
-        .on_render_hold(move |terminal, held| {
-            // A panic inside a callback aborts the process.
-            let Ok(mut renderer) = renderer.try_borrow_mut() else {
-                log::error!("render hold changed while the renderer was in use");
-                return;
-            };
-            if held && renderer.shown_since_refresh {
-                renderer.refresh(terminal);
-            }
-            renderer.held_since = held.then(Instant::now);
-        })
-        .expect("register render hold callback");
+    term.renderer.borrow_mut().holds_allowed = true;
 }
 
 pub(super) fn spawn_event_loop(
@@ -990,7 +1080,8 @@ impl IoLoop {
                 .expect("compress scrollback");
             self.compression_due = match result {
                 CompressionResult::Pending => Some(now + COMPRESSION_STEP),
-                CompressionResult::Complete | CompressionResult::Unsupported => None,
+                // Later libghostty versions may add results.
+                _ => None,
             };
         }
 
@@ -1106,7 +1197,7 @@ fn zed_point(term: &Term, coordinate: PointCoordinate) -> Point {
 }
 
 /// `None` when the cell is not on the active screen.
-fn grid_ref_point(term: &Term, grid_ref: &GridRef<'_>) -> Option<Point> {
+fn grid_ref_point(term: &Term, grid_ref: GridRef<'_>) -> Option<Point> {
     term.terminal
         .point_from_grid_ref(grid_ref, PointSpace::Screen)
         .expect("resolve grid point")
@@ -1118,7 +1209,7 @@ pub(super) fn display_offset(term: &Term) -> usize {
 }
 
 /// Rows between the bottom of the viewport and the bottom of the screen.
-fn viewport_offset(terminal: &GhosttyTerminal<'static, 'static>) -> usize {
+fn viewport_offset(terminal: &GhosttyTerminal<'_>) -> usize {
     let scrollbar = terminal.scrollbar().expect("read scrollbar");
     (scrollbar.total - scrollbar.offset - scrollbar.len) as usize
 }
@@ -1192,7 +1283,9 @@ pub(super) fn scroll_display(term: &mut Term, scroll: Scroll) {
         Scroll::Top => ScrollViewport::Top,
         Scroll::Bottom => ScrollViewport::Bottom,
     };
-    term.terminal.scroll_viewport(scroll);
+    term.terminal
+        .scroll_viewport(scroll)
+        .expect("scroll viewport");
 }
 
 pub(super) fn scroll_to_point(term: &mut Term, point: Point) {
@@ -1204,7 +1297,9 @@ pub(super) fn scroll_to_point(term: &mut Term, point: Point) {
     let y = coordinate.y as usize;
     if y < top || y >= top + rows {
         let row = y.saturating_sub(rows / 2);
-        term.terminal.scroll_viewport(ScrollViewport::Row(row));
+        term.terminal
+            .scroll_viewport(ScrollViewport::Row(row))
+            .expect("scroll viewport");
     }
 }
 
@@ -1216,7 +1311,8 @@ fn display_top_row(term: &Term) -> usize {
 /// Scrolls by `count` of the shell's prompts, back into history when negative.
 pub(super) fn scroll_to_prompt(term: &mut Term, count: isize) {
     term.terminal
-        .scroll_viewport(ScrollViewport::DeltaPrompt(count));
+        .scroll_viewport(ScrollViewport::DeltaPrompt(count))
+        .expect("scroll viewport");
 }
 
 // --- Command output ---
@@ -1235,13 +1331,13 @@ fn command_output_of(term: &Term, grid_ref: GridRef<'_>) -> Option<Range> {
         .terminal
         .select_output(grid_ref)
         .expect("select command output")?;
-    let start = grid_ref_point(term, &output.start())?;
+    let start = grid_ref_point(term, output.start())?;
     // With no prompt above the cell, libghostty selects from the oldest row:
     // a login banner, or output whose prompt has left the scrollback.
     if start == Point::new(-(history_rows(term) as i32), 0) {
         return None;
     }
-    Some(Range::new(start, grid_ref_point(term, &output.end())?))
+    Some(Range::new(start, grid_ref_point(term, output.end())?))
 }
 
 /// Remembers the command output at `point`, for selecting it after more output
@@ -1356,7 +1452,7 @@ fn install_selection(term: &mut Term) {
         .as_ref()
         .and_then(|tracked| ghostty_selection(term, &tracked.selection));
     term.terminal
-        .set_selection(selection.as_ref())
+        .set_selection(selection)
         .expect("set selection");
 }
 
@@ -1381,6 +1477,7 @@ fn ghostty_selection<'t>(term: &'t Term, selection: &Selection) -> Option<Ghostt
             .expect("resolve selection point")
     };
     Some(GhosttySelection::new(
+        &term.terminal,
         grid_ref(first),
         grid_ref(last),
         false,
@@ -1454,12 +1551,8 @@ fn cell_char(term: &Term, point: Point) -> Option<char> {
     ) {
         return None;
     }
-    let codepoint = cell.codepoint().expect("read cell codepoint");
-    Some(
-        char::from_u32(codepoint)
-            .filter(|&c| c != '\0')
-            .unwrap_or(' '),
-    )
+    let character = cell.codepoint().expect("read cell codepoint");
+    Some(if character == '\0' { ' ' } else { character })
 }
 
 fn is_word_boundary(term: &Term, point: Point) -> bool {
@@ -1523,9 +1616,11 @@ fn line_end(term: &Term, mut point: Point) -> Point {
 }
 
 pub(super) fn selection_text(term: &Term) -> Option<String> {
-    let mut formatter = Formatter::new_selection(&term.terminal).expect("create formatter")?;
+    let selection = term.terminal.selection().expect("read selection")?;
+    let mut formatter = Formatter::new(&term.terminal).expect("create formatter");
     let bytes = formatter
-        .set_unwrap(true)
+        .set_selection(Some(selection))
+        .and_then(|formatter| formatter.set_unwrap(true))
         .and_then(|formatter| formatter.set_trim(true))
         .and_then(|formatter| formatter.format_alloc(None))
         .expect("format selection");
@@ -1544,13 +1639,13 @@ pub(super) fn selection_text(term: &Term) -> Option<String> {
 fn selection_range(term: &Term) -> Option<SelectionRange> {
     let selection = term.terminal.selection().expect("read selection")?;
     let (start, end) = (
-        grid_ref_point(term, &selection.start())?,
-        grid_ref_point(term, &selection.end())?,
+        grid_ref_point(term, selection.start())?,
+        grid_ref_point(term, selection.end())?,
     );
     Some(SelectionRange {
         start: start.min(end),
         end: start.max(end),
-        is_block: selection.is_rectangle(),
+        is_block: selection.rectangle(),
     })
 }
 
@@ -1828,6 +1923,7 @@ impl Renderer {
             },
             cursor_blinking: false,
             held_since: None,
+            holds_allowed: false,
             shown_since_refresh: true,
             images: ImageIterator::new().expect("create image iterator"),
             placements_generation: None,
@@ -1837,7 +1933,7 @@ impl Renderer {
     }
 
     /// The frame to show: the live screen, or during a render hold the last frame shown.
-    fn display_frame(&mut self, terminal: &GhosttyTerminal<'static, 'static>) -> Frame {
+    fn display_frame(&mut self, terminal: &GhosttyTerminal<'_>) -> Frame {
         // An expired hold is ignored here and ended by `expire_render_hold`,
         // which also ends it in the terminal.
         if self.hold_time_left().is_none() {
@@ -1853,7 +1949,7 @@ impl Renderer {
     }
 
     /// Copies the visible screen's changed rows and the cursor out of the terminal.
-    fn refresh(&mut self, terminal: &GhosttyTerminal<'static, 'static>) {
+    fn refresh(&mut self, terminal: &GhosttyTerminal<'_>) {
         self.shown_since_refresh = false;
         self.display_offset = viewport_offset(terminal);
         let Self {
@@ -1904,9 +2000,9 @@ impl Renderer {
             CursorShape::Hidden
         } else {
             match cursor_state.visual_style {
-                CursorVisualStyle::Bar => CursorShape::Bar,
-                CursorVisualStyle::Underline => CursorShape::Underline,
-                CursorVisualStyle::BlockHollow => CursorShape::HollowBlock,
+                CursorStyle::Bar => CursorShape::Bar,
+                CursorStyle::Underline => CursorShape::Underline,
+                CursorStyle::BlockHollow => CursorShape::HollowBlock,
                 _ => CursorShape::Block,
             }
         };
@@ -1960,7 +2056,7 @@ impl Renderer {
 
 /// Lists the images on screen, reusing the pixels of the ones already listed.
 fn read_images(
-    terminal: &GhosttyTerminal<'static, 'static>,
+    terminal: &GhosttyTerminal<'_>,
     snapshot: &Snapshot<'static, '_>,
     iterator: &mut ImageIterator<'static>,
     textures: &mut HashMap<(u32, u64), Arc<RenderImage>>,
@@ -1970,10 +2066,7 @@ fn read_images(
         / f32::from(terminal.cols().expect("read columns"));
     let cell_height = terminal.height_px().expect("read height") as f32
         / f32::from(terminal.rows().expect("read rows"));
-    let graphics = terminal
-        .kitty_graphics()
-        .expect("read kitty graphics")
-        .expect("kitty graphics are enabled when the terminal is created");
+    let graphics = terminal.kitty_graphics().expect("read kitty graphics");
     let mut shown = HashMap::default();
     let mut placements = Vec::new();
     let mut iteration = iterator.update(snapshot).expect("iterate images");
@@ -2327,7 +2420,7 @@ const IMAGE_PLACEHOLDER: char = '\u{10EEEE}';
 
 /// Copies one row out of libghostty's render state.
 fn read_row(
-    terminal: &GhosttyTerminal<'static, 'static>,
+    terminal: &GhosttyTerminal<'_>,
     cells: &mut CellIterator<'static>,
     layout: &CellLayout,
     row: &RowIteration<'static, '_>,
@@ -2507,9 +2600,8 @@ pub(super) fn content_text(term: &Term) -> String {
         return String::new();
     };
     let mut formatter = Formatter::new(&term.terminal).expect("create formatter");
-    // SAFETY: `all` is a snapshot of this terminal's active screen, and the
-    // formatter's shared borrow keeps the terminal from changing until it is dropped.
-    let bytes = unsafe { formatter.set_selection(Some(&all)) }
+    let bytes = formatter
+        .set_selection(Some(all))
         .and_then(|formatter| formatter.set_unwrap(true))
         .and_then(|formatter| formatter.set_trim(true))
         .and_then(|formatter| formatter.format_alloc(None))
@@ -2599,18 +2691,16 @@ pub(super) fn search_matches(term: &mut Term, searcher: Search) -> Vec<Range> {
         .set_needle(terminal, searcher.search.needle.as_bytes())
         .expect("set search needle");
     search.run(terminal).expect("run search");
-    let snapshot = search.snapshot(terminal).expect("read search matches");
     let point = |grid_ref| {
-        let coordinate = snapshot
-            .terminal()
-            .point_from_grid_ref(&grid_ref, PointSpace::Screen)
+        let coordinate = terminal
+            .point_from_grid_ref(grid_ref, PointSpace::Screen)
             .expect("resolve match point")
             .expect("match is on the active screen");
         Point::new(coordinate.y as i32 - history, usize::from(coordinate.x))
     };
     let mut storage = MatchBuffer::new();
-    snapshot
-        .matches(&mut storage)
+    search
+        .matches(terminal, &mut storage)
         .expect("read search matches")
         .rev()
         .map(|found| Range::new(point(found.start()), point(found.end())))
@@ -3183,7 +3273,7 @@ mod tests {
                     decoded,
                     DecodedCell {
                         content,
-                        codepoint,
+                        codepoint: u32::from(codepoint),
                         wide,
                         style_id: decoded.style_id,
                         has_hyperlink,
