@@ -1918,8 +1918,11 @@ impl Terminal {
                 }
             }
             TerminalBackendEvent::ProgramStatus(report) => {
+                let status = self.status();
                 let needs_user = self.program_status.apply(report);
-                cx.emit(Event::StatusChanged);
+                if self.status() != status {
+                    cx.emit(Event::StatusChanged);
+                }
                 if let Some(record) = needs_user {
                     cx.emit(Event::Notification {
                         title: record.label().to_owned(),
@@ -1928,8 +1931,11 @@ impl Terminal {
                 }
             }
             TerminalBackendEvent::ProgramStatusClear(id) => {
+                let status = self.status();
                 self.program_status.clear(&id);
-                cx.emit(Event::StatusChanged);
+                if self.status() != status {
+                    cx.emit(Event::StatusChanged);
+                }
             }
             TerminalBackendEvent::PromptStart => {
                 self.note_prompt_mark();
@@ -2376,6 +2382,7 @@ impl Terminal {
             self.template.alternate_scroll,
             generation,
         );
+        let status = self.status();
         self.output_generation = generation;
         self.term = term;
         self.output_processor = None;
@@ -2408,6 +2415,9 @@ impl Terminal {
         self.cwd_history.clear();
         self.pending_cwd_boundary = None;
         self.reported_working_directory = None;
+        if status.is_some() {
+            cx.emit(Event::StatusChanged);
+        }
         self.write_output(bytes, cx);
         cx.emit(Event::BlinkChanged(cursor_blinking(&self.term.lock())));
         cx.emit(Event::BreadcrumbsChanged);
