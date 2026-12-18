@@ -2544,10 +2544,12 @@ pub(super) fn shrink_to_used(_term: &mut Term) {}
 pub(super) unsafe fn append_text_to_term(term: &mut Term, text_lines: &[&str]) {
     let mut text = String::from("\r\n");
     for line in text_lines {
-        text.push_str(line);
+        // The parser would act on control characters, which alacritty drops.
+        text.extend(line.chars().filter(|character| !character.is_control()));
         text.push_str("\r\n");
     }
-    term.terminal.vt_write(text.as_bytes());
+    // The task's output may have ended inside an escape sequence.
+    write_from_ground(&mut term.terminal, text.as_bytes());
 }
 
 // --- Search and hyperlinks ---
@@ -3268,6 +3270,18 @@ mod tests {
         assert_eq!(line_text(&live_frame(&term), 0), "before");
         term.terminal.vt_write(b"\x1b[?2026l");
         assert_eq!(line_text(&live_frame(&term), 0), "after");
+    }
+
+    #[test]
+    fn appends_text_after_an_unfinished_escape_sequence() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"ok\x1b]0;x");
+        unsafe { append_text_to_term(&mut term, &["a\x1b[2Jb\rc"]) };
+        let frame = live_frame(&term);
+        assert_eq!(line_text(&frame, 0), "ok");
+        // Control characters are dropped rather than acted on.
+        assert_eq!(line_text(&frame, 1), "a[2Jbc");
     }
 
     #[test]
