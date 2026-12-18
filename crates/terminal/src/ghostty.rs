@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, Once,
+        Arc, LazyLock, Once,
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     time::{Duration, Instant},
@@ -176,7 +176,6 @@ struct Renderer {
     state: RenderState<'static>,
     rows: RowIterator<'static>,
     cells: CellIterator<'static>,
-    cell_layout: CellLayout,
     /// Each viewport row's cells, kept until libghostty marks the row dirty.
     row_cells: Vec<(RowId, Vec<CellData>)>,
     /// The scroll position and cursor that go with `row_cells`.
@@ -1789,11 +1788,12 @@ fn expire_render_hold(term: &mut Term) -> bool {
 
 impl Renderer {
     fn new() -> Self {
+        // A layout that can't be read fails here rather than inside a callback.
+        LazyLock::force(&CELL_LAYOUT);
         Self {
             state: RenderState::new().expect("create render state"),
             rows: RowIterator::new().expect("create row iterator"),
             cells: CellIterator::new().expect("create cell iterator"),
-            cell_layout: CellLayout::from_manifest().expect("read libghostty's cell layout"),
             row_cells: Vec::new(),
             display_offset: 0,
             cursor: Cursor {
@@ -1834,7 +1834,6 @@ impl Renderer {
             state,
             rows,
             cells,
-            cell_layout,
             row_cells,
             ..
         } = self;
@@ -1854,7 +1853,7 @@ impl Renderer {
                 if !cached {
                     let row_data = (
                         id,
-                        read_row(terminal, cells, cell_layout, row, viewport_row as u32),
+                        read_row(terminal, cells, &CELL_LAYOUT, row, viewport_row as u32),
                     );
                     match row_cells.get_mut(viewport_row) {
                         Some(slot) => *slot = row_data,
@@ -2125,6 +2124,10 @@ struct CellLayout {
     wides: [CellWide; 4],
     hyperlink: BitField,
 }
+
+/// Read once: the manifest is large and the same for every terminal.
+static CELL_LAYOUT: LazyLock<CellLayout> =
+    LazyLock::new(|| CellLayout::from_manifest().expect("read libghostty's cell layout"));
 
 /// The fields of a packed cell that the cell itself holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
