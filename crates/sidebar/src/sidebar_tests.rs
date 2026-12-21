@@ -4943,7 +4943,7 @@ async fn test_thread_switcher_preview_skips_unloaded_terminal(cx: &mut TestAppCo
         .unwrap();
     cx.run_until_parked();
     let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
-    let dormant = TerminalId::new();
+    let dormant = TerminalId::test_new();
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.preview_switcher_selection(
             &ThreadSwitcherSelection::Terminal {
