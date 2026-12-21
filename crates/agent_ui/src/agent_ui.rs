@@ -4,7 +4,6 @@ mod agent_diff;
 mod agent_panel;
 mod agent_registry_ui;
 mod buffer_codegen;
-pub mod claude_code_thread;
 mod completion_provider;
 mod config_options;
 mod context;
@@ -24,6 +23,7 @@ mod model_selector;
 mod model_selector_popover;
 mod profile_selector;
 mod system_notifications;
+pub mod terminal_agent;
 mod terminal_codegen;
 mod terminal_inline_assistant;
 pub mod terminal_thread_metadata_store;
@@ -402,8 +402,12 @@ actions!(
         NewTerminalThread,
         /// Starts a new terminal thread that runs Claude Code.
         NewClaudeCodeThread,
+        /// Starts a new terminal thread that runs Codex.
+        NewCodexThread,
         /// Opens a copy of the active Claude Code thread's conversation in a new thread.
         ForkClaudeCodeThread,
+        /// Opens a copy of the active Codex conversation in a new thread.
+        ForkCodexThread,
     ]
 );
 
@@ -694,7 +698,7 @@ pub fn init(
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
     terminal_thread_metadata_store::init(cx);
-    claude_code_thread::init(cx);
+    terminal_agent::init(cx);
 
     inline_assistant::init(fs.clone(), prompt_builder.clone(), cx);
     terminal_inline_assistant::init(fs.clone(), prompt_builder, cx);

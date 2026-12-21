@@ -40,6 +40,7 @@ use crate::ManageProfiles;
 use crate::agent_connection_store::AgentConnectionStore;
 use crate::completion_provider::{AgentContextSelection, AgentContextSource};
 use crate::system_notifications::NotificationTag;
+use crate::terminal_agent::{self, TerminalAgent};
 use crate::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, compose_terminal_thread_title,
     normalize_terminal_custom_title, terminal_title_without_prefix,
@@ -500,7 +501,22 @@ pub fn init(cx: &mut App) {
                 .register_action(|workspace, _: &crate::NewClaudeCodeThread, window, cx| {
                     if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                         panel.update(cx, |panel, cx| {
-                            panel.new_claude_code_thread(
+                            panel.new_terminal_agent_thread(
+                                TerminalAgent::ClaudeCode,
+                                Some(workspace),
+                                AgentThreadSource::AgentPanel,
+                                window,
+                                cx,
+                            )
+                        });
+                        workspace.focus_panel::<AgentPanel>(window, cx);
+                    }
+                })
+                .register_action(|workspace, _: &crate::NewCodexThread, window, cx| {
+                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                        panel.update(cx, |panel, cx| {
+                            panel.new_terminal_agent_thread(
+                                TerminalAgent::Codex,
                                 Some(workspace),
                                 AgentThreadSource::AgentPanel,
                                 window,
@@ -1079,6 +1095,7 @@ pub(crate) struct AgentThread {
 }
 
 struct AgentTerminal {
+    terminal_id: TerminalId,
     view: Entity<TerminalView>,
     title_editor: Option<Entity<Editor>>,
     title_editor_initial_title: Option<String>,
@@ -1131,7 +1148,13 @@ impl AgentTerminal {
 
     fn current_terminal_title(&self, cx: &App) -> SharedString {
         let view = self.view.read(cx);
-        Self::terminal_title_for_view(view, cx)
+        let title = Self::terminal_title_for_view(view, cx);
+        if let Some((_, name)) = terminal_agent::codex_title(&title)
+            && terminal_agent::agent(self.terminal_id, cx) == Some(TerminalAgent::Codex)
+        {
+            return name.unwrap_or("Codex").to_owned().into();
+        }
+        title
     }
 
     fn terminal_title(&self, cx: &App) -> SharedString {
@@ -1279,8 +1302,7 @@ pub struct AgentPanel {
     focus_handle: FocusHandle,
     base_view: BaseView,
     last_created_entry_kind: AgentPanelEntryKind,
-    /// Whether the entry created last was a Claude Code thread.
-    last_created_claude_code_thread: bool,
+    last_created_terminal_agent: Option<TerminalAgent>,
     draft_thread: Option<Entity<ConversationView>>,
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
@@ -1543,17 +1565,17 @@ impl AgentPanel {
 
                     if let Some(serialized_panel) = &serialized_panel {
                         panel.last_created_entry_kind = serialized_panel.last_created_entry_kind;
-                        panel.last_created_claude_code_thread =
-                            panel.workspace_id.is_some_and(|workspace_id| {
-                                crate::claude_code_thread::last_created_in_workspace(
+                        panel.last_created_terminal_agent =
+                            panel.workspace_id.and_then(|workspace_id| {
+                                terminal_agent::last_created_in_workspace(
                                     workspace_id,
                                     cx,
                                 )
                             });
                     } else if let Some(entry_kind) = global_last_created_entry_kind {
                         panel.last_created_entry_kind = entry_kind;
-                        if crate::claude_code_thread::last_created_anywhere(cx) {
-                            panel.set_last_created_claude_code_thread(true, cx);
+                        if let Some(agent) = terminal_agent::last_created_anywhere(cx) {
+                            panel.set_last_created_terminal_agent(Some(agent), cx);
                         }
                     }
 
@@ -1703,7 +1725,7 @@ impl AgentPanel {
             workspace_id,
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
-            last_created_claude_code_thread: false,
+            last_created_terminal_agent: None,
             workspace,
             user_store,
             project: project.clone(),
@@ -1929,8 +1951,14 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.should_create_claude_code_thread_for_new_entry(cx) {
-            self.new_claude_code_thread(workspace, AgentThreadSource::AgentPanel, window, cx);
+        if let Some(agent) = self.terminal_agent_for_new_entry(cx) {
+            self.new_terminal_agent_thread(
+                agent,
+                workspace,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
         } else if self.should_create_terminal_for_new_entry(cx) {
             self.new_terminal(workspace, AgentThreadSource::AgentPanel, window, cx);
         } else {
@@ -2183,23 +2211,31 @@ impl AgentPanel {
         );
     }
 
-    /// Starts a terminal thread that runs Claude Code. A project with
-    /// several folders asks which one the session starts in.
-    pub fn new_claude_code_thread(
+    /// In a multi-folder workspace, ask which folder to start in.
+    pub fn new_terminal_agent_thread(
         &mut self,
+        agent: TerminalAgent,
         workspace: Option<&Workspace>,
         source: AgentThreadSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.supports_claude_code_thread(cx) {
+        if !self.supports_terminal_agent(cx) {
             return;
         }
         let terminal_id = TerminalId::new();
-        let folders = crate::claude_code_thread::folders(self.project.read(cx), cx);
+        let folders = terminal_agent::folders(self.project.read(cx), cx);
         if folders.len() < 2 {
             let working_directory = self.terminal_working_directory(workspace, cx);
-            self.spawn_claude_code_thread(terminal_id, None, working_directory, source, window, cx);
+            self.spawn_terminal_agent_thread(
+                terminal_id,
+                agent,
+                None,
+                working_directory,
+                source,
+                window,
+                cx,
+            );
             return;
         }
 
@@ -2207,13 +2243,14 @@ impl AgentPanel {
         // empty panel must not start an entry of its own.
         self.pending_terminal_spawn = Some(terminal_id);
         let picked_folder =
-            crate::claude_code_thread::pick_folder(folders, self.workspace.clone(), window, cx);
+            terminal_agent::pick_folder(agent, folders, self.workspace.clone(), window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let picked_folder = picked_folder.await;
             this.update_in(cx, |this, window, cx| match picked_folder {
                 Some(folder) => {
-                    this.spawn_claude_code_thread(
+                    this.spawn_terminal_agent_thread(
                         terminal_id,
+                        agent,
                         None,
                         Some(folder),
                         source,
@@ -2227,9 +2264,8 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    /// Starts a Claude Code thread with a copy of the conversation in
-    /// `original`, in the same folder.
-    pub fn fork_claude_code_thread(
+    /// Fork a conversation in the same folder as the original.
+    pub fn fork_terminal_agent_thread(
         &mut self,
         original: &TerminalThreadMetadata,
         workspace: Option<&Workspace>,
@@ -2237,11 +2273,17 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.supports_claude_code_thread(cx) {
+        if !self.supports_terminal_agent(cx) {
+            return;
+        }
+        let Some(agent) = terminal_agent::agent(original.terminal_id, cx) else {
+            return;
+        };
+        if !agent.can_fork_in_terminal(self.project.read(cx), cx) {
             return;
         }
         let Some(fork_source) =
-            crate::claude_code_thread::fork_source(original.terminal_id, self.project.read(cx), cx)
+            terminal_agent::fork_source(original.terminal_id, self.project.read(cx), cx)
         else {
             return;
         };
@@ -2251,8 +2293,9 @@ impl AgentPanel {
         cx.spawn_in(window, async move |this, cx| {
             let fork_source = fork_source.await;
             this.update_in(cx, |this, window, cx| match fork_source {
-                Ok(fork_source) => this.spawn_claude_code_thread(
+                Ok(fork_source) => this.spawn_terminal_agent_thread(
                     terminal_id,
+                    agent,
                     fork_source,
                     working_directory,
                     source,
@@ -2260,7 +2303,7 @@ impl AgentPanel {
                     cx,
                 ),
                 Err(error) => {
-                    this.show_claude_code_error(error, cx);
+                    this.show_terminal_agent_error(error, cx);
                     this.cancel_terminal_spawn(terminal_id, window, cx);
                 }
             })
@@ -2268,19 +2311,14 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    fn fork_active_claude_code_thread(
-        &mut self,
-        _: &crate::ForkClaudeCodeThread,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn fork_active_terminal_agent_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self
             .active_terminal_id()
             .and_then(|terminal_id| self.terminal_metadata(terminal_id, cx))
         else {
             return;
         };
-        self.fork_claude_code_thread(&active, None, AgentThreadSource::AgentPanel, window, cx);
+        self.fork_terminal_agent_thread(&active, None, AgentThreadSource::AgentPanel, window, cx);
     }
 
     /// Gives up on a terminal that `pending_terminal_spawn` announced.
@@ -2298,9 +2336,10 @@ impl AgentPanel {
         }
     }
 
-    fn spawn_claude_code_thread(
+    fn spawn_terminal_agent_thread(
         &mut self,
         terminal_id: TerminalId,
+        agent: TerminalAgent,
         fork_source: Option<uuid::Uuid>,
         working_directory: Option<PathBuf>,
         source: AgentThreadSource,
@@ -2308,8 +2347,8 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Terminal, cx);
-        self.set_last_created_claude_code_thread(true, cx);
-        crate::claude_code_thread::register(terminal_id, fork_source, cx);
+        self.set_last_created_terminal_agent(Some(agent), cx);
+        terminal_agent::register(terminal_id, agent, fork_source, cx);
         self.spawn_terminal(
             terminal_id,
             working_directory,
@@ -2325,28 +2364,32 @@ impl AgentPanel {
         );
     }
 
-    // Resuming needs Claude Code's transcripts, which are only looked for on
-    // this machine.
-    pub fn supports_claude_code_thread(&self, cx: &App) -> bool {
+    // Both CLIs keep session metadata on the local machine.
+    pub fn supports_terminal_agent(&self, cx: &App) -> bool {
         self.supports_terminal(cx) && self.project.read(cx).is_local()
     }
 
-    fn is_showing_claude_code_thread(&self, cx: &App) -> bool {
-        matches!(self.visible_surface(), VisibleSurface::Terminal(_))
-            && self.active_terminal_id().is_some_and(|terminal_id| {
-                crate::claude_code_thread::is_claude_code_thread(terminal_id, cx)
-            })
+    fn visible_terminal_agent(&self, cx: &App) -> Option<TerminalAgent> {
+        if !matches!(self.visible_surface(), VisibleSurface::Terminal(_)) {
+            return None;
+        }
+        terminal_agent::agent(self.active_terminal_id()?, cx)
     }
 
-    pub fn should_create_claude_code_thread_for_new_entry(&self, cx: &App) -> bool {
-        self.last_created_entry_kind == AgentPanelEntryKind::Terminal
-            && self.last_created_claude_code_thread
-            && self.supports_claude_code_thread(cx)
+    pub fn terminal_agent_for_new_entry(&self, cx: &App) -> Option<TerminalAgent> {
+        self.last_created_terminal_agent.filter(|_| {
+            self.last_created_entry_kind == AgentPanelEntryKind::Terminal
+                && self.supports_terminal_agent(cx)
+        })
     }
 
-    fn set_last_created_claude_code_thread(&mut self, last_created: bool, cx: &mut Context<Self>) {
-        self.last_created_claude_code_thread = last_created;
-        crate::claude_code_thread::set_last_created(self.workspace_id, last_created, cx);
+    fn set_last_created_terminal_agent(
+        &mut self,
+        agent: Option<TerminalAgent>,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_created_terminal_agent = agent;
+        terminal_agent::set_last_created(self.workspace_id, agent, cx);
     }
 
     fn terminal_working_directory(
@@ -2373,7 +2416,7 @@ impl AgentPanel {
         entry_kind: AgentPanelEntryKind,
         cx: &mut Context<Self>,
     ) {
-        self.set_last_created_claude_code_thread(false, cx);
+        self.set_last_created_terminal_agent(None, cx);
         if self.last_created_entry_kind != entry_kind {
             self.last_created_entry_kind = entry_kind;
             self.serialize(cx);
@@ -2409,7 +2452,7 @@ impl AgentPanel {
         self.pending_terminal_spawn = Some(terminal_id);
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
-        let claude_code_launch = crate::claude_code_thread::launch(
+        let agent_launch = terminal_agent::launch(
             terminal_id,
             terminal_working_directory.as_deref(),
             self.project.read(cx),
@@ -2438,7 +2481,7 @@ impl AgentPanel {
                     return anyhow::Ok(());
                 }
             };
-            let claude_code_launch = match claude_code_launch {
+            let agent_launch = match agent_launch {
                 Some(launch) => Some(launch.await),
                 None => None,
             };
@@ -2463,9 +2506,9 @@ impl AgentPanel {
                     window,
                     cx,
                 );
-                let init_command = match claude_code_launch {
+                let init_command = match agent_launch {
                     Some(launch) => {
-                        this.claude_code_command(launch, &terminal_for_init_command, cx)
+                        this.terminal_agent_command(launch, &terminal_for_init_command, cx)
                     }
                     None => init_command,
                 };
@@ -2497,11 +2540,10 @@ impl AgentPanel {
         })
     }
 
-    /// The command line that starts a Claude Code thread's session. A failure
-    /// is shown, and leaves the thread's shell at its prompt.
-    fn claude_code_command(
+    /// Leave the shell open on launch errors.
+    fn terminal_agent_command(
         &self,
-        launch: Result<crate::claude_code_thread::ClaudeCodeLaunch>,
+        launch: Result<terminal_agent::Launch>,
         terminal: &Entity<terminal::Terminal>,
         cx: &mut Context<Self>,
     ) -> Option<String> {
@@ -2509,14 +2551,14 @@ impl AgentPanel {
         match launch.and_then(|launch| launch.command(shell_kind)) {
             Ok(command) => Some(command),
             Err(error) => {
-                self.show_claude_code_error(error, cx);
+                self.show_terminal_agent_error(error, cx);
                 None
             }
         }
     }
 
-    fn show_claude_code_error(&self, error: anyhow::Error, cx: &mut Context<Self>) {
-        let error = error.context("failed to start Claude Code");
+    fn show_terminal_agent_error(&self, error: anyhow::Error, cx: &mut Context<Self>) {
+        let error = error.context("failed to start terminal agent");
         log::error!("{error:#}");
         self.workspace
             .update(cx, |workspace, cx| workspace.show_error(error, cx))
@@ -2620,10 +2662,16 @@ impl AgentPanel {
         let terminal_subscription = cx.subscribe_in(
             &terminal_entity,
             window,
-            move |this, _terminal, event: &TerminalEvent, window, cx| match event {
+            move |this, terminal, event: &TerminalEvent, window, cx| match event {
                 TerminalEvent::TitleChanged
                 | TerminalEvent::Wakeup
                 | TerminalEvent::BreadcrumbsChanged => {
+                    if matches!(event, TerminalEvent::BreadcrumbsChanged) {
+                        let terminal = terminal.read(cx);
+                        let title = terminal.breadcrumb_text.clone();
+                        let home = terminal.launch_env("CODEX_HOME").map(PathBuf::from);
+                        terminal_agent::record_codex_title(terminal_id, &title, home, cx);
+                    }
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
                 }
@@ -2655,6 +2703,7 @@ impl AgentPanel {
             .map(|title| title.to_string())
             .unwrap_or_default();
         let mut terminal = AgentTerminal {
+            terminal_id,
             view: terminal_view,
             title_editor: None,
             title_editor_initial_title: None,
@@ -6261,26 +6310,27 @@ impl AgentPanel {
 
         let can_create_entries = self.has_open_project(cx);
         let supports_terminal = self.supports_terminal(cx);
-        let supports_claude_code_thread = self.supports_claude_code_thread(cx);
+        let supports_terminal_agent = self.supports_terminal_agent(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
-        let showing_claude_code_thread = self.is_showing_claude_code_thread(cx);
-        let showing_plain_terminal = showing_terminal && !showing_claude_code_thread;
+        let active_terminal_agent = self.visible_terminal_agent(cx);
+        let showing_plain_terminal = showing_terminal && active_terminal_agent.is_none();
 
-        let (selected_agent_custom_icon, selected_agent_label) = if showing_claude_code_thread {
-            (None, SharedString::from("Claude Code"))
-        } else if showing_terminal {
-            (None, SharedString::from("Terminal"))
-        } else if let Agent::Custom { id, .. } = &self.selected_agent {
-            let store = agent_server_store.read(cx);
-            let icon = store.agent_icon(&id);
+        let (selected_agent_custom_icon, selected_agent_label) =
+            if let Some(agent) = active_terminal_agent {
+                (None, SharedString::from(agent.label()))
+            } else if showing_terminal {
+                (None, SharedString::from("Terminal"))
+            } else if let Agent::Custom { id, .. } = &self.selected_agent {
+                let store = agent_server_store.read(cx);
+                let icon = store.agent_icon(&id);
 
-            let label = store
-                .agent_display_name(&id)
-                .unwrap_or_else(|| self.selected_agent.label());
-            (icon, label)
-        } else {
-            (None, self.selected_agent.label())
-        };
+                let label = store
+                    .agent_display_name(&id)
+                    .unwrap_or_else(|| self.selected_agent.label());
+                (icon, label)
+            } else {
+                (None, self.selected_agent.label())
+            };
 
         let new_thread_menu_builder: Rc<
             dyn Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>>,
@@ -6366,39 +6416,44 @@ impl AgentPanel {
                                     }),
                             )
                         })
-                        .when(supports_claude_code_thread, |menu| {
-                            menu.item(
-                                ContextMenuEntry::new("Claude Code")
-                                    .when(showing_claude_code_thread, |this| {
-                                        this.action(Box::new(NewThread))
-                                    })
-                                    .when(!showing_claude_code_thread, |this| {
-                                        this.action(Box::new(crate::NewClaudeCodeThread))
-                                    })
-                                    .icon(IconName::AiClaude)
-                                    .icon_color(Color::Muted)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_claude_code_thread(
-                                                                Some(workspace),
-                                                                AgentThreadSource::AgentPanel,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
+                        .when(supports_terminal_agent, |mut menu| {
+                            for agent in [TerminalAgent::ClaudeCode, TerminalAgent::Codex] {
+                                let action: Box<dyn gpui::Action> = match agent {
+                                    TerminalAgent::ClaudeCode => {
+                                        Box::new(crate::NewClaudeCodeThread)
+                                    }
+                                    TerminalAgent::Codex => Box::new(crate::NewCodexThread),
+                                };
+                                menu = menu.item(
+                                    ContextMenuEntry::new(agent.label())
+                                        .action(action)
+                                        .icon(agent.icon())
+                                        .icon_color(Color::Muted)
+                                        .handler({
+                                            let workspace = workspace.clone();
+                                            move |window, cx| {
+                                                if let Some(workspace) = workspace.upgrade() {
+                                                    workspace.update(cx, |workspace, cx| {
+                                                        if let Some(panel) =
+                                                            workspace.panel::<AgentPanel>(cx)
+                                                        {
+                                                            panel.update(cx, |panel, cx| {
+                                                                panel.new_terminal_agent_thread(
+                                                                    agent,
+                                                                    Some(workspace),
+                                                                    AgentThreadSource::AgentPanel,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    });
+                                                }
                                             }
-                                        }
-                                    }),
-                            )
+                                        }),
+                                );
+                            }
+                            menu
                         })
                         .map(|mut menu| {
                             let agent_server_store = agent_server_store.read(cx);
@@ -6511,8 +6566,8 @@ impl AgentPanel {
             .unwrap_or(false);
 
         let has_custom_icon = selected_agent_custom_icon.is_some();
-        let selected_agent_builtin_icon = if showing_claude_code_thread {
-            Some(IconName::AiClaude)
+        let selected_agent_builtin_icon = if let Some(agent) = active_terminal_agent {
+            Some(agent.icon())
         } else if showing_terminal {
             Some(IconName::Terminal)
         } else {
@@ -7046,12 +7101,41 @@ impl Render for AgentPanel {
             .on_action(
                 cx.listener(|this, _: &crate::NewClaudeCodeThread, window, cx| {
                     cx.stop_propagation();
-                    this.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+                    this.new_terminal_agent_thread(
+                        TerminalAgent::ClaudeCode,
+                        None,
+                        AgentThreadSource::AgentPanel,
+                        window,
+                        cx,
+                    );
                 }),
             )
-            .when(self.is_showing_claude_code_thread(cx), |this| {
-                this.on_action(cx.listener(Self::fork_active_claude_code_thread))
-            })
+            .on_action(cx.listener(|this, _: &crate::NewCodexThread, window, cx| {
+                cx.stop_propagation();
+                this.new_terminal_agent_thread(
+                    TerminalAgent::Codex,
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                );
+            }))
+            .when_some(
+                self.visible_terminal_agent(cx)
+                    .filter(|agent| agent.can_fork_in_terminal(self.project.read(cx), cx)),
+                |this, agent| match agent {
+                    TerminalAgent::ClaudeCode => this.on_action(cx.listener(
+                        |this, _: &crate::ForkClaudeCodeThread, window, cx| {
+                            this.fork_active_terminal_agent_thread(window, cx);
+                        },
+                    )),
+                    TerminalAgent::Codex => this.on_action(cx.listener(
+                        |this, _: &crate::ForkCodexThread, window, cx| {
+                            this.fork_active_terminal_agent_thread(window, cx);
+                        },
+                    )),
+                },
+            )
             .on_action(cx.listener(|this, _: &RenameSelectedThread, window, cx| {
                 let Some(terminal_id) = this.active_terminal_id() else {
                     return;
@@ -7435,7 +7519,6 @@ impl AgentPanel {
 mod tests {
     use super::*;
     use crate::NewWorktreeBranchTarget;
-    use crate::claude_code_thread::Conversation;
     use crate::conversation_view::tests::{StubAgentServer, init_test};
     use crate::test_support::{
         active_session_id, active_thread_id, open_thread_with_connection,
@@ -7453,6 +7536,7 @@ mod tests {
     use project::{Project, WorktreePaths};
     use settings::{SettingsStore, WorkingDirectory};
     use std::any::Any;
+    use terminal_agent::Conversation;
 
     use serde_json::json;
     use std::path::{Path, PathBuf};
@@ -8485,7 +8569,7 @@ mod tests {
     }
 
     fn first_session_id(terminal_id: TerminalId, cx: &mut VisualTestContext) -> uuid::Uuid {
-        cx.update(|_, cx| crate::claude_code_thread::session_id(terminal_id, cx))
+        cx.update(|_, cx| terminal_agent::session_id(terminal_id, cx))
             .expect("the thread should have a Claude Code session")
     }
 
@@ -8526,11 +8610,11 @@ mod tests {
                 .read(cx)
                 .shell_kind()
         });
-        let command = crate::claude_code_thread::ClaudeCodeLaunch::new(
+        let command = terminal_agent::Launch::claude_code(
             session_id,
             conversation,
             additional_directories,
-            crate::claude_code_thread::hook_settings_file(terminal_id),
+            terminal_agent::hook_settings_file(terminal_id),
         )
         .command(shell_kind)
         .expect("the command should be buildable");
@@ -8565,7 +8649,13 @@ mod tests {
 
         spawn_next_terminal_without_shell(&panel, &mut cx);
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+            panel.new_terminal_agent_thread(
+                TerminalAgent::ClaudeCode,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
 
@@ -8595,7 +8685,7 @@ mod tests {
         assert_ne!(repeated_terminal_id, terminal_id);
         cx.update(|_, cx| {
             assert!(
-                crate::claude_code_thread::is_claude_code_thread(repeated_terminal_id, cx),
+                terminal_agent::agent(repeated_terminal_id, cx) == Some(TerminalAgent::ClaudeCode),
                 "a new entry after a Claude Code thread should be one too"
             );
         });
@@ -8607,18 +8697,18 @@ mod tests {
         cx.run_until_parked();
         panel.read_with(&cx, |panel, cx| {
             assert!(
-                !panel.should_create_claude_code_thread_for_new_entry(cx),
+                panel.terminal_agent_for_new_entry(cx).is_none(),
                 "creating another kind of entry should end the repeat"
             );
         });
 
         let fs = panel.read_with(&cx, |panel, _| panel.fs.as_fake());
-        let settings_file = crate::claude_code_thread::hook_settings_file(terminal_id);
+        let settings_file = terminal_agent::hook_settings_file(terminal_id);
         assert!(
             fs.is_file(&settings_file).await,
             "the session is started with settings of the thread's own"
         );
-        let session_report_file = crate::claude_code_thread::session_report_file(terminal_id);
+        let session_report_file = terminal_agent::session_report_file(terminal_id);
         assert!(
             fs.load(&settings_file)
                 .await
@@ -8633,15 +8723,110 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert!(
-                !crate::claude_code_thread::is_claude_code_thread(terminal_id, cx),
+                terminal_agent::agent(terminal_id, cx).is_none(),
                 "closing the thread should forget its session"
             );
-            assert!(crate::claude_code_thread::is_claude_code_thread(
-                repeated_terminal_id,
-                cx
-            ));
+            assert_eq!(
+                terminal_agent::agent(repeated_terminal_id, cx),
+                Some(TerminalAgent::ClaudeCode)
+            );
         });
         assert!(!fs.is_file(&settings_file).await);
+    }
+
+    #[gpui::test]
+    async fn test_codex_thread_uses_selected_folder_and_tracks_title(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        add_project_folder(&panel, "/other", &mut cx).await;
+        spawn_next_terminal_without_shell(&panel, &mut cx);
+        cx.dispatch_action(crate::NewCodexThread);
+        cx.run_until_parked();
+        cx.dispatch_action(menu::SelectNext);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        let id = panel.read_with(&cx, |panel, cx| {
+            let id = panel.active_terminal_id().expect("Codex should be active");
+            assert_eq!(panel.visible_terminal_agent(cx), Some(TerminalAgent::Codex));
+            assert_eq!(
+                panel.terminal_agent_for_new_entry(cx),
+                Some(TerminalAgent::Codex)
+            );
+            assert_eq!(
+                terminal_agent::terminal_thread_icon(id, cx),
+                IconName::AiOpenAi
+            );
+            assert_eq!(
+                panel
+                    .terminals
+                    .get(&id)
+                    .unwrap()
+                    .working_directory
+                    .as_deref(),
+                Some(Path::new("/other"))
+            );
+            id
+        });
+        let commands = typed_into_terminal(&panel, id, &mut cx);
+        let [command] = commands.as_slice() else {
+            panic!("expected a single command")
+        };
+        assert!(command.starts_with(" codex -c "), "{command}");
+        assert!(!command.contains("--add-dir"), "{command}");
+        assert!(!command.contains("/project"));
+        assert!(!command.contains("/other"));
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            panel
+                .terminals
+                .get(&id)
+                .unwrap()
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.breadcrumb_text =
+                "codex | 01a298af-78b8-7170-9f26-91627... | Compare results".into();
+            cx.emit(TerminalEvent::BreadcrumbsChanged);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(
+                panel.terminals.get(&id).unwrap().title(cx).as_ref(),
+                "Compare results"
+            );
+            assert_eq!(
+                panel.terminal_metadata(id, cx).unwrap().title.as_ref(),
+                "Compare results"
+            );
+            assert!(!TerminalAgent::Codex.can_fork_in_terminal(panel.project.read(cx), cx));
+            assert!(TerminalAgent::ClaudeCode.can_fork_in_terminal(panel.project.read(cx), cx));
+        });
+        cx.dispatch_action(crate::ForkCodexThread);
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.pending_terminal_spawn.is_none());
+            assert_eq!(panel.active_terminal_id(), Some(id));
+            assert_eq!(panel.terminals.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_codex_fork_action_stays_in_codex(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        for action in [false, true] {
+            spawn_next_terminal_without_shell(&panel, &mut cx);
+            if action {
+                cx.dispatch_action(crate::ForkCodexThread);
+            } else {
+                cx.dispatch_action(crate::NewCodexThread);
+            }
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(panel.visible_terminal_agent(cx), Some(TerminalAgent::Codex));
+            });
+        }
+        panel.read_with(&cx, |panel, _| assert_eq!(panel.terminals.len(), 2));
     }
 
     #[gpui::test]
@@ -8653,7 +8838,13 @@ mod tests {
         // terminal of its own when it is shown.
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
-            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+            panel.new_terminal_agent_thread(
+                TerminalAgent::ClaudeCode,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
             panel.set_active(true, window, cx);
         });
         cx.run_until_parked();
@@ -8670,7 +8861,7 @@ mod tests {
         let folder_picker_is_open = |cx: &mut VisualTestContext| {
             workspace.read_with(cx, |workspace, cx| {
                 workspace
-                    .active_modal::<crate::claude_code_thread::FolderPicker>(cx)
+                    .active_modal::<terminal_agent::FolderPicker>(cx)
                     .is_some()
             })
         };
@@ -8688,7 +8879,7 @@ mod tests {
         cx.update(|_, cx| {
             for terminal in &terminals {
                 assert!(
-                    !crate::claude_code_thread::is_claude_code_thread(terminal.id, cx),
+                    terminal_agent::agent(terminal.id, cx).is_none(),
                     "dismissing the picker should not create a Claude Code thread"
                 );
             }
@@ -8696,7 +8887,13 @@ mod tests {
 
         spawn_next_terminal_without_shell(&panel, &mut cx);
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+            panel.new_terminal_agent_thread(
+                TerminalAgent::ClaudeCode,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         assert!(folder_picker_is_open(&mut cx));
@@ -8764,10 +8961,10 @@ mod tests {
                 moved_terminal_id,
                 cleared_terminal_id,
             ] {
-                crate::claude_code_thread::register(terminal_id, None, cx);
+                terminal_agent::register(terminal_id, TerminalAgent::ClaudeCode, None, cx);
             }
             [unused_terminal_id, used_terminal_id].map(|terminal_id| {
-                crate::claude_code_thread::session_id(terminal_id, cx)
+                terminal_agent::session_id(terminal_id, cx)
                     .expect("the thread should have a Claude Code session")
             })
         });
@@ -8779,13 +8976,13 @@ mod tests {
             (cleared_terminal_id, cleared_session_id, "clear"),
         ] {
             fs.atomic_write(
-                crate::claude_code_thread::session_report_file(terminal_id),
+                terminal_agent::session_report_file(terminal_id),
                 json!({ "session_id": session_id, "source": source }).to_string(),
             )
             .await
             .expect("the session report should be written");
         }
-        let transcripts_directory = crate::claude_code_thread::transcripts_directory();
+        let transcripts_directory = terminal_agent::transcripts_directory();
         fs.insert_tree(&transcripts_directory, json!({ "-project": {} }))
             .await;
         for session_id in [used_session_id, moved_session_id] {
@@ -8800,8 +8997,16 @@ mod tests {
 
         for (terminal_id, session_id, conversation) in [
             (unused_terminal_id, unused_session_id, Conversation::New),
-            (used_terminal_id, used_session_id, Conversation::Saved),
-            (moved_terminal_id, moved_session_id, Conversation::Saved),
+            (
+                used_terminal_id,
+                used_session_id,
+                Conversation::Saved(used_session_id),
+            ),
+            (
+                moved_terminal_id,
+                moved_session_id,
+                Conversation::Saved(moved_session_id),
+            ),
             (cleared_terminal_id, cleared_session_id, Conversation::New),
         ] {
             spawn_next_terminal_without_shell(&panel, &mut cx);
@@ -8837,14 +9042,14 @@ mod tests {
         let (panel, mut cx) = setup_panel(cx).await;
         add_project_folder(&panel, "/other", &mut cx).await;
         let fs = panel.read_with(&cx, |panel, _| panel.fs.as_fake());
-        let transcripts = crate::claude_code_thread::transcripts_directory().join("-other");
+        let transcripts = terminal_agent::transcripts_directory().join("-other");
         fs.insert_tree(&transcripts, json!({})).await;
         let save_transcript = |session_id: uuid::Uuid| {
             fs.insert_file(transcripts.join(format!("{session_id}.jsonl")), Vec::new())
         };
         let report_session = |terminal_id: TerminalId, session_id: uuid::Uuid| {
             fs.atomic_write(
-                crate::claude_code_thread::session_report_file(terminal_id),
+                terminal_agent::session_report_file(terminal_id),
                 json!({ "session_id": session_id }).to_string(),
             )
         };
@@ -8864,7 +9069,7 @@ mod tests {
             spawn_next_terminal_without_shell(&panel, cx);
             panel.update_in(cx, |panel, window, cx| {
                 let source = AgentThreadSource::AgentPanel;
-                panel.fork_claude_code_thread(&metadata(forked), None, source, window, cx);
+                panel.fork_terminal_agent_thread(&metadata(forked), None, source, window, cx);
             });
             cx.run_until_parked();
             let fork = panel
@@ -8901,7 +9106,7 @@ mod tests {
         };
 
         let original = TerminalId::new();
-        cx.update(|_, cx| crate::claude_code_thread::register(original, None, cx));
+        cx.update(|_, cx| terminal_agent::register(original, TerminalAgent::ClaudeCode, None, cx));
         let fork_of_nothing = fork(original, &mut cx);
         let session = first_session_id(fork_of_nothing, &mut cx);
         assert_started_with(fork_of_nothing, session, Conversation::New, &mut cx);
@@ -8926,7 +9131,12 @@ mod tests {
 
         save_transcript(first_fork_session).await;
         restore(first_fork, &mut cx);
-        assert_started_with(first_fork, first_fork_session, Conversation::Saved, &mut cx);
+        assert_started_with(
+            first_fork,
+            first_fork_session,
+            Conversation::Saved(first_fork_session),
+            &mut cx,
+        );
 
         let cleared_session = uuid::Uuid::new_v4();
         report_session(first_fork, cleared_session)
@@ -8944,7 +9154,13 @@ mod tests {
             panel.update_in(cx, |panel, window, cx| {
                 let source = AgentThreadSource::AgentPanel;
                 if claude_code {
-                    panel.new_claude_code_thread(None, source, window, cx);
+                    panel.new_terminal_agent_thread(
+                        TerminalAgent::ClaudeCode,
+                        None,
+                        source,
+                        window,
+                        cx,
+                    );
                 } else {
                     panel.new_terminal(None, source, window, cx);
                 }
@@ -8966,7 +9182,13 @@ mod tests {
         let (panel, mut cx) = setup_panel(cx).await;
         spawn_next_terminal_without_shell(&panel, &mut cx);
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+            panel.new_terminal_agent_thread(
+                TerminalAgent::ClaudeCode,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
         let original = panel
@@ -8975,14 +9197,14 @@ mod tests {
         panel
             .read_with(&cx, |panel, _| panel.fs.as_fake())
             .atomic_write(
-                crate::claude_code_thread::session_report_file(original),
+                terminal_agent::session_report_file(original),
                 "not a session report".to_string(),
             )
             .await
             .expect("the session report should be written");
 
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.fork_active_claude_code_thread(&crate::ForkClaudeCodeThread, window, cx);
+            panel.fork_active_terminal_agent_thread(window, cx);
         });
         cx.run_until_parked();
         panel.read_with(&cx, |panel, _| {
@@ -9046,16 +9268,22 @@ mod tests {
 
         spawn_next_terminal_without_shell(&panel_a, cx);
         panel_a.update_in(cx, |panel, window, cx| {
-            panel.new_claude_code_thread(None, AgentThreadSource::AgentPanel, window, cx);
+            panel.new_terminal_agent_thread(
+                TerminalAgent::ClaudeCode,
+                None,
+                AgentThreadSource::AgentPanel,
+                window,
+                cx,
+            );
         });
         cx.run_until_parked();
 
         panel_a.read_with(cx, |panel, cx| {
-            assert!(panel.should_create_claude_code_thread_for_new_entry(cx));
+            assert!(panel.terminal_agent_for_new_entry(cx) == Some(TerminalAgent::ClaudeCode));
         });
         panel_b.read_with(cx, |panel, cx| {
             assert!(
-                !panel.should_create_claude_code_thread_for_new_entry(cx),
+                panel.terminal_agent_for_new_entry(cx).is_none(),
                 "a Claude Code thread in another workspace should not change what this one repeats"
             );
         });
@@ -9073,13 +9301,13 @@ mod tests {
         reloaded_b.read_with(cx, |panel, cx| {
             assert!(panel.should_create_terminal_for_new_entry(cx));
             assert!(
-                !panel.should_create_claude_code_thread_for_new_entry(cx),
+                panel.terminal_agent_for_new_entry(cx).is_none(),
                 "a workspace with panel state of its own should keep repeating its own kind"
             );
         });
         loaded_c.read_with(cx, |panel, cx| {
             assert!(
-                panel.should_create_claude_code_thread_for_new_entry(cx),
+                panel.terminal_agent_for_new_entry(cx) == Some(TerminalAgent::ClaudeCode),
                 "a workspace without panel state should follow the entry created last anywhere"
             );
         });

@@ -1,5 +1,4 @@
-//! Terminal threads that run a Claude Code session, and resume the session
-//! Claude Code was in last when the thread is restored.
+//! Terminal threads that resume the conversation last shown in each terminal.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,49 +23,118 @@ use workspace::{DismissDecision, ModalView, Workspace, WorkspaceId};
 
 use crate::TerminalId;
 
-const STATE_KEY: &str = "agent_panel__claude_code_threads";
+// Keep the original data readable by older builds.
+const LEGACY_STATE_KEY: &str = "agent_panel__claude_code_threads";
+const STATE_KEY: &str = "agent_panel__terminal_agents";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalAgent {
+    ClaudeCode,
+    Codex,
+}
+
+impl TerminalAgent {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+
+    // A separate "codex fork" terminal drops any additional writable folders.
+    pub fn can_fork_in_terminal(self, project: &Project, cx: &App) -> bool {
+        self == Self::ClaudeCode
+            || project
+                .visible_worktrees(cx)
+                .filter(|tree| tree.read(cx).root_dir().is_some())
+                .nth(1)
+                .is_none()
+    }
+
+    pub(crate) fn icon(self) -> IconName {
+        match self {
+            Self::ClaudeCode => IconName::AiClaude,
+            Self::Codex => IconName::AiOpenAi,
+        }
+    }
+}
+
+// The original store used bare UUIDs and booleans for Claude Code.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Session {
+    ClaudeCode(Uuid),
+    Codex {
+        thread_id: Option<String>,
+        named: bool,
+        // A sidebar fork can happen before the terminal is restored.
+        home: Option<PathBuf>,
+    },
+}
+
+impl Session {
+    fn agent(&self) -> TerminalAgent {
+        match self {
+            Self::ClaudeCode(_) => TerminalAgent::ClaudeCode,
+            Self::Codex { .. } => TerminalAgent::Codex,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(untagged)]
+enum LastCreated {
+    Agent(TerminalAgent),
+    Legacy(bool),
+    #[default]
+    Shell,
+}
+
+impl LastCreated {
+    fn agent(self) -> Option<TerminalAgent> {
+        match self {
+            Self::Agent(agent) => Some(agent),
+            Self::Legacy(true) => Some(TerminalAgent::ClaudeCode),
+            Self::Legacy(false) | Self::Shell => None,
+        }
+    }
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
-    /// Claude Code session id by terminal thread id.
-    sessions: HashMap<String, Uuid>,
-    /// The session a fork copies the conversation of, by terminal thread id of
-    /// the fork. Claude Code saves the copy with the fork's first message.
-    /// Until then, restoring the fork makes a new copy, which has what was
-    /// said in the source since.
+    sessions: HashMap<String, Session>,
+    // Claude Code only saves a fork with its first message.
     fork_sources: HashMap<String, Uuid>,
-    /// Whether the entry created last in a workspace was a Claude Code
-    /// thread, by workspace id.
-    last_created_by_workspace: HashMap<i64, bool>,
-    /// The same for the entry created last in any workspace: what a workspace
-    /// without agent panel state starts from.
-    last_created: bool,
+    last_created_by_workspace: HashMap<i64, LastCreated>,
+    last_created: LastCreated,
 }
 
 #[derive(Default)]
-struct ClaudeCodeThreads {
+struct TerminalAgentThreads {
     state: State,
     pending_write: Option<Task<()>>,
 }
 
-impl Global for ClaudeCodeThreads {}
+impl Global for TerminalAgentThreads {}
 
 pub(crate) fn init(cx: &mut App) {
-    let state = KeyValueStore::global(cx)
+    let store = KeyValueStore::global(cx);
+    let state = store
         .read_kvp(STATE_KEY)
         .log_err()
         .flatten()
+        .or_else(|| store.read_kvp(LEGACY_STATE_KEY).log_err().flatten())
         .and_then(|json| serde_json::from_str::<State>(&json).log_err())
         .unwrap_or_default();
-    cx.set_global(ClaudeCodeThreads {
+    cx.set_global(TerminalAgentThreads {
         state,
         pending_write: None,
     });
 }
 
 fn update_state(cx: &mut App, update: impl FnOnce(&mut State)) {
-    let threads = cx.default_global::<ClaudeCodeThreads>();
+    let threads = cx.default_global::<TerminalAgentThreads>();
     update(&mut threads.state);
     let Some(json) = serde_json::to_string(&threads.state).log_err() else {
         return;
@@ -80,27 +148,30 @@ fn update_state(cx: &mut App, update: impl FnOnce(&mut State)) {
         }
         kvp.write_kvp(STATE_KEY.to_string(), json).await.log_err();
     });
-    cx.default_global::<ClaudeCodeThreads>().pending_write = Some(write);
+    cx.default_global::<TerminalAgentThreads>().pending_write = Some(write);
 }
 
-pub(crate) fn session_id(terminal_id: TerminalId, cx: &App) -> Option<Uuid> {
-    cx.try_global::<ClaudeCodeThreads>()?
+fn session(terminal_id: TerminalId, cx: &App) -> Option<&Session> {
+    cx.try_global::<TerminalAgentThreads>()?
         .state
         .sessions
         .get(&terminal_id.to_key_string())
-        .copied()
 }
 
-pub fn is_claude_code_thread(terminal_id: TerminalId, cx: &App) -> bool {
-    session_id(terminal_id, cx).is_some()
+pub fn agent(terminal_id: TerminalId, cx: &App) -> Option<TerminalAgent> {
+    session(terminal_id, cx).map(Session::agent)
+}
+
+#[cfg(test)]
+pub(crate) fn session_id(terminal_id: TerminalId, cx: &App) -> Option<Uuid> {
+    match session(terminal_id, cx)? {
+        Session::ClaudeCode(id) => Some(*id),
+        Session::Codex { .. } => None,
+    }
 }
 
 pub fn terminal_thread_icon(terminal_id: TerminalId, cx: &App) -> IconName {
-    if is_claude_code_thread(terminal_id, cx) {
-        IconName::AiClaude
-    } else {
-        IconName::Terminal
-    }
+    agent(terminal_id, cx).map_or(IconName::Terminal, TerminalAgent::icon)
 }
 
 /// What Claude Code puts in front of its terminal title while it waits for
@@ -111,30 +182,44 @@ const IDLE_TITLE_SYMBOL: &str = "✳";
 /// terminal title starts with: Claude Code's idle symbol says no more than
 /// its logo.
 pub fn icon_stands_for_title_symbol(terminal_id: TerminalId, symbol: &str, cx: &App) -> bool {
-    symbol == IDLE_TITLE_SYMBOL && is_claude_code_thread(terminal_id, cx)
+    symbol == IDLE_TITLE_SYMBOL && agent(terminal_id, cx) == Some(TerminalAgent::ClaudeCode)
 }
 
-/// Makes `terminal_id` a Claude Code thread with a session id of its own. The
-/// session starts with a copy of the conversation in `fork_source`, if any.
-pub(crate) fn register(terminal_id: TerminalId, fork_source: Option<Uuid>, cx: &mut App) {
+pub(crate) fn register(
+    terminal_id: TerminalId,
+    agent: TerminalAgent,
+    fork_source: Option<Uuid>,
+    cx: &mut App,
+) {
     update_state(cx, |state| {
         let key = terminal_id.to_key_string();
         if let Some(fork_source) = fork_source {
             state.fork_sources.insert(key.clone(), fork_source);
         }
-        state.sessions.insert(key, Uuid::new_v4());
+        let session = match agent {
+            TerminalAgent::ClaudeCode => Session::ClaudeCode(Uuid::new_v4()),
+            TerminalAgent::Codex => Session::Codex {
+                thread_id: None,
+                named: false,
+                home: None,
+            },
+        };
+        state.sessions.insert(key, session);
     });
 }
 
 pub(crate) fn forget(terminal_id: TerminalId, cx: &mut App) {
-    if !is_claude_code_thread(terminal_id, cx) {
+    let Some(agent) = agent(terminal_id, cx) else {
         return;
-    }
+    };
     update_state(cx, |state| {
         let key = terminal_id.to_key_string();
         state.sessions.remove(&key);
         state.fork_sources.remove(&key);
     });
+    if agent != TerminalAgent::ClaudeCode {
+        return;
+    }
     let fs = <dyn Fs>::global(cx);
     cx.background_spawn(async move {
         for file in [
@@ -151,47 +236,40 @@ pub(crate) fn forget(terminal_id: TerminalId, cx: &mut App) {
     .detach();
 }
 
-/// Whether the entry created last in the workspace was a Claude Code thread.
-pub(crate) fn last_created_in_workspace(workspace_id: WorkspaceId, cx: &App) -> bool {
-    cx.try_global::<ClaudeCodeThreads>().is_some_and(|threads| {
-        threads
-            .state
-            .last_created_by_workspace
-            .get(&i64::from(workspace_id))
-            == Some(&true)
-    })
+pub(crate) fn last_created_in_workspace(
+    workspace_id: WorkspaceId,
+    cx: &App,
+) -> Option<TerminalAgent> {
+    cx.try_global::<TerminalAgentThreads>()?
+        .state
+        .last_created_by_workspace
+        .get(&i64::from(workspace_id))?
+        .agent()
 }
 
-/// Whether the entry created last in any workspace was a Claude Code thread.
-pub(crate) fn last_created_anywhere(cx: &App) -> bool {
-    cx.try_global::<ClaudeCodeThreads>()
-        .is_some_and(|threads| threads.state.last_created)
+pub(crate) fn last_created_anywhere(cx: &App) -> Option<TerminalAgent> {
+    cx.try_global::<TerminalAgentThreads>()?
+        .state
+        .last_created
+        .agent()
 }
 
-/// Records whether the entry just created was a Claude Code thread.
-/// `workspace_id` is `None` for a workspace that is not saved.
 pub(crate) fn set_last_created(
     workspace_id: Option<WorkspaceId>,
-    last_created: bool,
+    agent: Option<TerminalAgent>,
     cx: &mut App,
 ) {
-    let workspace_id = workspace_id.map(i64::from);
-    let is_current = cx.try_global::<ClaudeCodeThreads>().is_some_and(|threads| {
-        let state = &threads.state;
-        state.last_created == last_created
-            && workspace_id.is_none_or(|workspace_id| {
-                state.last_created_by_workspace.get(&workspace_id) == Some(&last_created)
-            })
-    });
-    if is_current {
+    if last_created_anywhere(cx) == agent
+        && workspace_id.is_none_or(|id| last_created_in_workspace(id, cx) == agent)
+    {
         return;
     }
     update_state(cx, |state| {
-        state.last_created = last_created;
-        if let Some(workspace_id) = workspace_id {
+        state.last_created = agent.map_or(LastCreated::Shell, LastCreated::Agent);
+        if let Some(id) = workspace_id {
             state
                 .last_created_by_workspace
-                .insert(workspace_id, last_created);
+                .insert(id.into(), state.last_created);
         }
     });
 }
@@ -217,6 +295,7 @@ pub(crate) fn folders(project: &Project, cx: &App) -> Vec<PathBuf> {
 
 /// Asks which of `folders` to use. `None` when the picker is dismissed.
 pub(crate) fn pick_folder(
+    agent: TerminalAgent,
     folders: Vec<PathBuf>,
     workspace: WeakEntity<Workspace>,
     window: &mut Window,
@@ -227,7 +306,7 @@ pub(crate) fn pick_folder(
         workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    FolderPicker::new(folders, picked_tx, window, cx)
+                    FolderPicker::new(agent, folders, picked_tx, window, cx)
                 })
             })
             .log_err()?;
@@ -242,12 +321,14 @@ pub(crate) struct FolderPicker {
 
 impl FolderPicker {
     fn new(
+        agent: TerminalAgent,
         folders: Vec<PathBuf>,
         picked: oneshot::Sender<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let delegate = FolderPickerDelegate {
+            agent,
             labels: folders
                 .iter()
                 .map(|folder| folder.compact().to_string_lossy().into_owned())
@@ -305,6 +386,7 @@ impl Render for FolderPicker {
 }
 
 struct FolderPickerDelegate {
+    agent: TerminalAgent,
     folders: Vec<PathBuf>,
     /// What each of `folders` is listed and matched as.
     labels: Vec<String>,
@@ -317,11 +399,11 @@ impl PickerDelegate for FolderPickerDelegate {
     type ListItem = ListItem;
 
     fn name() -> &'static str {
-        "claude code folder picker"
+        "terminal agent folder picker"
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Start Claude Code in…".into()
+        format!("Start {} in…", self.agent.label()).into()
     }
 
     fn match_count(&self) -> usize {
@@ -413,7 +495,7 @@ impl PickerDelegate for FolderPickerDelegate {
     ) -> Option<Self::ListItem> {
         let folder_match = self.matches.get(index)?;
         Some(
-            ListItem::new(("claude-code-folder", index))
+            ListItem::new(("terminal-agent-folder", index))
                 .inset(true)
                 .spacing(ListItemSpacing::Sparse)
                 .toggle_state(selected)
@@ -425,69 +507,91 @@ impl PickerDelegate for FolderPickerDelegate {
     }
 }
 
-/// The conversation a Claude Code session starts with.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Conversation {
     New,
-    /// The one Claude Code has saved under the session's own id.
-    Saved,
-    /// A copy of the one saved under another session's id.
+    Saved(Uuid),
     CopyOf(Uuid),
 }
 
-/// How to start Claude Code in a thread's shell.
-pub(crate) struct ClaudeCodeLaunch {
-    session_id: Uuid,
-    conversation: Conversation,
-    /// The project's folders other than the one the session starts in.
-    /// Claude Code does not keep these across a resume.
-    additional_directories: Vec<PathBuf>,
-    /// Settings with the hooks that tell Zed about the session.
-    settings_file: PathBuf,
+enum Program {
+    ClaudeCode {
+        session_id: Uuid,
+        settings_file: PathBuf,
+    },
+    Codex,
 }
 
-impl ClaudeCodeLaunch {
+pub(crate) struct Launch {
+    program: Program,
+    conversation: Conversation,
+    additional_directories: Vec<PathBuf>,
+}
+
+impl Launch {
     #[cfg(test)]
-    pub(crate) fn new(
+    pub(crate) fn claude_code(
         session_id: Uuid,
         conversation: Conversation,
         additional_directories: &[&str],
         settings_file: impl Into<PathBuf>,
     ) -> Self {
         Self {
-            session_id,
+            program: Program::ClaudeCode {
+                session_id,
+                settings_file: settings_file.into(),
+            },
             conversation,
             additional_directories: additional_directories.iter().map(PathBuf::from).collect(),
-            settings_file: settings_file.into(),
         }
     }
 
-    /// The command line to type into the thread's shell. The shell exits
-    /// with Claude Code, which closes the thread, but stays when Claude Code
-    /// fails, so that its error can be read.
     pub(crate) fn command(&self, shell_kind: ShellKind) -> Result<String> {
-        let session_id = self.session_id;
-        let session = match self.conversation {
-            Conversation::New => format!("--session-id {session_id}"),
-            Conversation::Saved => format!("--resume {session_id}"),
-            Conversation::CopyOf(fork_source) => {
-                format!("--resume {fork_source} --fork-session --session-id {session_id}")
+        // A leading space keeps the launch out of fish's history.
+        let mut command = match &self.program {
+            Program::ClaudeCode {
+                session_id,
+                settings_file,
+            } => {
+                let session = match self.conversation {
+                    Conversation::New => format!("--session-id {session_id}"),
+                    Conversation::Saved(id) => format!("--resume {id}"),
+                    Conversation::CopyOf(source) => {
+                        format!("--resume {source} --fork-session --session-id {session_id}")
+                    }
+                };
+                let mut command = format!(
+                    " claude {session} --settings {}",
+                    quote(settings_file, shell_kind)?
+                );
+                if !self.additional_directories.is_empty() {
+                    command.push_str(" --add-dir");
+                }
+                for directory in &self.additional_directories {
+                    command.push(' ');
+                    command.push_str(&quote(directory, shell_kind)?);
+                }
+                command
+            }
+            Program::Codex => {
+                // Ghostty reports status via OSC 7501. A BEL would notify twice.
+                let title = shell_kind
+                    .try_quote(r#"tui.terminal_title=["app-name","thread-id","thread-name"]"#)
+                    .context("Cannot quote the Codex title setting for this shell")?;
+                let mut command = format!(" codex -c {title}");
+                if terminal::SUPPORTS_PROGRAM_STATUS {
+                    command.push_str(" -c tui.notifications=false");
+                }
+                match self.conversation {
+                    // --add-dir grants writes without a trust prompt.
+                    Conversation::New => {}
+                    Conversation::Saved(id) => command.push_str(&format!(" resume {id}")),
+                    Conversation::CopyOf(id) => command.push_str(&format!(" fork {id}")),
+                }
+                command
             }
         };
-        // Shells can keep a line with a leading space out of their history;
-        // fish does by default.
-        let mut command = format!(
-            " claude {session} --settings {}",
-            quote(&self.settings_file, shell_kind)?
-        );
-        if !self.additional_directories.is_empty() {
-            command.push_str(" --add-dir");
-        }
-        for directory in &self.additional_directories {
-            command.push(' ');
-            command.push_str(&quote(directory, shell_kind)?);
-        }
-        // Without `&&` the shell would also exit after a failure.
+        // Leave a shell open on failure so the error can be read.
         if shell_kind.sequential_and_commands_separator() == "&&" {
             command.push_str(" && exit");
         }
@@ -495,41 +599,39 @@ impl ClaudeCodeLaunch {
     }
 }
 
-/// Works out how to start the Claude Code session of `terminal_id`, or `None`
-/// when it is not a Claude Code thread.
 pub(crate) fn launch(
     terminal_id: TerminalId,
     working_directory: Option<&Path>,
     project: &Project,
     cx: &App,
-) -> Option<Task<Result<ClaudeCodeLaunch>>> {
+) -> Option<Task<Result<Launch>>> {
     let thread_session = ThreadSession::new(terminal_id, cx)?;
-    let additional_directories = folders(project, cx)
-        .into_iter()
-        .filter(|folder| Some(folder.as_path()) != working_directory)
-        .collect();
+    let additional_directories = match thread_session.session.agent() {
+        TerminalAgent::ClaudeCode => folders(project, cx)
+            .into_iter()
+            .filter(|folder| Some(folder.as_path()) != working_directory)
+            .collect(),
+        TerminalAgent::Codex => Vec::new(),
+    };
     let fs = project.fs().clone();
     Some(cx.background_spawn(async move {
-        let (session_id, conversation) = thread_session.current(fs.clone()).await?;
-        let settings_file = hook_settings_file(terminal_id);
-        fs.create_dir(&thread_files_directory()).await?;
-        fs.atomic_write(
-            settings_file.clone(),
-            hook_settings(&session_report_file(terminal_id))?,
-        )
-        .await?;
-        Ok(ClaudeCodeLaunch {
-            session_id,
+        let (program, conversation) = thread_session.current(fs.clone()).await?;
+        if let Program::ClaudeCode { settings_file, .. } = &program {
+            fs.create_dir(&thread_files_directory()).await?;
+            fs.atomic_write(
+                settings_file.clone(),
+                hook_settings(&session_report_file(terminal_id))?,
+            )
+            .await?;
+        }
+        Ok(Launch {
+            program,
             conversation,
             additional_directories,
-            settings_file,
         })
     }))
 }
 
-/// Works out which session a fork of `terminal_id` copies the conversation of:
-/// none while the thread has no conversation yet. Returns `None` when it is not
-/// a Claude Code thread.
 pub(crate) fn fork_source(
     terminal_id: TerminalId,
     project: &Project,
@@ -538,51 +640,179 @@ pub(crate) fn fork_source(
     let thread_session = ThreadSession::new(terminal_id, cx)?;
     let fs = project.fs().clone();
     Some(cx.background_spawn(async move {
-        let (session_id, conversation) = thread_session.current(fs).await?;
+        let (_, conversation) = thread_session.current(fs).await?;
         Ok(match conversation {
             Conversation::New => None,
-            Conversation::Saved => Some(session_id),
-            Conversation::CopyOf(fork_source) => Some(fork_source),
+            Conversation::Saved(id) | Conversation::CopyOf(id) => Some(id),
         })
     }))
 }
 
-/// What Zed has stored about the session of a thread.
 struct ThreadSession {
     terminal_id: TerminalId,
-    first_session_id: Uuid,
+    session: Session,
     fork_source: Option<Uuid>,
 }
 
 impl ThreadSession {
     fn new(terminal_id: TerminalId, cx: &App) -> Option<Self> {
-        let state = &cx.try_global::<ClaudeCodeThreads>()?.state;
+        let state = &cx.try_global::<TerminalAgentThreads>()?.state;
         let key = terminal_id.to_key_string();
         Some(Self {
             terminal_id,
-            first_session_id: *state.sessions.get(&key)?,
+            session: state.sessions.get(&key)?.clone(),
             fork_source: state.fork_sources.get(&key).copied(),
         })
     }
 
-    /// The session the thread's Claude Code was in last, and the conversation
-    /// to start it with.
-    async fn current(&self, fs: Arc<dyn Fs>) -> Result<(Uuid, Conversation)> {
-        let session_id = reported_session_id(fs.as_ref(), self.terminal_id)
-            .await?
-            .unwrap_or(self.first_session_id);
-        let conversation = if has_transcript(fs, session_id).await? {
-            Conversation::Saved
-        } else if let Some(fork_source) = self.fork_source
-            // A fork that was cleared is in a later session, which is empty.
-            && session_id == self.first_session_id
-        {
-            Conversation::CopyOf(fork_source)
-        } else {
-            Conversation::New
-        };
-        Ok((session_id, conversation))
+    async fn current(&self, fs: Arc<dyn Fs>) -> Result<(Program, Conversation)> {
+        match &self.session {
+            Session::ClaudeCode(first_id) => {
+                let session_id = reported_session_id(fs.as_ref(), self.terminal_id)
+                    .await?
+                    .unwrap_or(*first_id);
+                let conversation = if has_transcript(fs, session_id).await? {
+                    Conversation::Saved(session_id)
+                } else if let Some(source) = self.fork_source
+                    && session_id == *first_id
+                {
+                    Conversation::CopyOf(source)
+                } else {
+                    Conversation::New
+                };
+                Ok((
+                    Program::ClaudeCode {
+                        session_id,
+                        settings_file: hook_settings_file(self.terminal_id),
+                    },
+                    conversation,
+                ))
+            }
+            Session::Codex {
+                thread_id,
+                named,
+                home,
+            } => {
+                let conversation = if let Some(prefix) = thread_id {
+                    let home = home
+                        .clone()
+                        .unwrap_or_else(|| paths::home_dir().join(".codex"));
+                    let found = codex_conversation(&home.join("state_5.sqlite"), prefix).await?;
+                    anyhow::ensure!(
+                        !named || found != Conversation::New,
+                        "No saved Codex thread matching {prefix} in {}",
+                        home.display()
+                    );
+                    found
+                } else if let Some(source) = self.fork_source {
+                    Conversation::CopyOf(source)
+                } else {
+                    Conversation::New
+                };
+                Ok((Program::Codex, conversation))
+            }
+        }
     }
+}
+
+// The Codex title follows /new, /resume and /fork. Version 0.179 shortens
+// thread-id to 29 characters plus "...", even with space to spare.
+fn valid_codex_id(id: &str) -> bool {
+    matches!(id.len(), 29 | 36)
+        && id.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+pub(crate) fn codex_title(title: &str) -> Option<(&str, Option<&str>)> {
+    let suffix = title.strip_prefix("codex | ")?;
+    let (id, name) = match suffix.split_once(" | ") {
+        Some((id, name)) => (id, Some(name)),
+        None => (suffix, None),
+    };
+    let prefix = match id.len() {
+        32 => id.strip_suffix("...")?,
+        36 => id,
+        _ => return None,
+    };
+    valid_codex_id(prefix).then_some((prefix, name))
+}
+
+pub(crate) fn record_codex_title(
+    terminal_id: TerminalId,
+    title: &str,
+    home: Option<PathBuf>,
+    cx: &mut App,
+) {
+    let Some((prefix, name)) = codex_title(title) else {
+        return;
+    };
+    let Some(Session::Codex {
+        thread_id, named, ..
+    }) = session(terminal_id, cx)
+    else {
+        return;
+    };
+    let has_name = name.is_some();
+    if thread_id.as_deref() != Some(prefix) || (has_name && !named) {
+        update_state(cx, |state| {
+            let key = terminal_id.to_key_string();
+            state.fork_sources.remove(&key);
+            state.sessions.insert(
+                key,
+                Session::Codex {
+                    thread_id: Some(prefix.to_owned()),
+                    named: has_name,
+                    home: home.or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from)),
+                },
+            );
+        });
+    }
+}
+
+// A selected subagent changes the title too. Follow its spawn edges back
+// to the top-level thread. An ordinary fork has no such edge.
+async fn codex_conversation(database: &Path, prefix: &str) -> Result<Conversation> {
+    anyhow::ensure!(valid_codex_id(prefix), "Invalid Codex thread identifier");
+    let query = format!(
+        "WITH RECURSIVE matches(id) AS (
+            SELECT id FROM threads WHERE id GLOB '{prefix}*' LIMIT 2
+         ), lineage(source, id) AS (
+            SELECT id, id FROM matches
+            UNION
+            SELECT lineage.source, edge.parent_thread_id
+            FROM lineage JOIN thread_spawn_edges AS edge ON edge.child_thread_id = lineage.id
+         )
+         SELECT id FROM lineage
+         WHERE NOT EXISTS (SELECT 1 FROM thread_spawn_edges WHERE child_thread_id = lineage.id)"
+    );
+    let output = util::command::new_command("sqlite3")
+        .args(["-noinit", "-readonly"])
+        .arg(database)
+        .arg(query)
+        .output()
+        .await
+        .context("Looking up Codex thread with sqlite3")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "Could not read Codex thread metadata: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let result = std::str::from_utf8(&output.stdout)?;
+    let mut ids = result.lines();
+    let Some(id) = ids.next() else {
+        // Codex doesn't persist a new chat until the first message.
+        return Ok(Conversation::New);
+    };
+    anyhow::ensure!(
+        ids.next().is_none(),
+        "Ambiguous Codex thread identifier {prefix}"
+    );
+    Ok(Conversation::Saved(Uuid::parse_str(id)?))
 }
 
 fn quote(path: &Path, shell_kind: ShellKind) -> Result<String> {
@@ -729,16 +959,171 @@ mod tests {
     use gpui::TestAppContext;
     use serde_json::json;
 
-    fn test_launch(
-        conversation: Conversation,
-        additional_directories: &[&str],
-    ) -> ClaudeCodeLaunch {
-        ClaudeCodeLaunch::new(
+    fn test_launch(conversation: Conversation, additional_directories: &[&str]) -> Launch {
+        Launch::claude_code(
             Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60),
             conversation,
             additional_directories,
             "/zed/thread.settings.json",
         )
+    }
+
+    #[gpui::test]
+    async fn test_read_original_claude_code_state(cx: &mut TestAppContext) {
+        let id = Uuid::new_v4();
+        let terminal = TerminalId::new();
+        let original = json!({
+            "sessions": {(terminal.to_key_string()): id},
+            "last_created": true,
+            "last_created_by_workspace": {"3": false, "4": true}
+        })
+        .to_string();
+        let store = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            KeyValueStore::global(cx)
+        });
+        store
+            .write_kvp(LEGACY_STATE_KEY.to_owned(), original.clone())
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            init(cx);
+            assert_eq!(session_id(terminal, cx), Some(id));
+            assert_eq!(last_created_anywhere(cx), Some(TerminalAgent::ClaudeCode));
+            assert_eq!(
+                last_created_in_workspace(WorkspaceId::from_i64(3), cx),
+                None
+            );
+            assert_eq!(
+                last_created_in_workspace(WorkspaceId::from_i64(4), cx),
+                Some(TerminalAgent::ClaudeCode)
+            );
+            set_last_created(None, Some(TerminalAgent::Codex), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            init(cx);
+            assert_eq!(session_id(terminal, cx), Some(id));
+            assert_eq!(last_created_anywhere(cx), Some(TerminalAgent::Codex));
+        });
+        assert_eq!(store.read_kvp(LEGACY_STATE_KEY).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn test_codex_commands() {
+        let saved = Uuid::new_v4();
+        let command = |conversation| {
+            Launch {
+                program: Program::Codex,
+                conversation,
+                additional_directories: vec!["/work/one".into(), "/work/my notes".into()],
+            }
+            .command(ShellKind::Fish)
+            .unwrap()
+        };
+        let new = command(Conversation::New);
+        assert!(new.starts_with(" codex -c "), "{new}");
+        assert!(new.contains("thread-id"));
+        assert!(!new.contains("--add-dir"), "{new}");
+        for (conversation, action) in [
+            (Conversation::Saved(saved), "resume"),
+            (Conversation::CopyOf(saved), "fork"),
+        ] {
+            let command = command(conversation);
+            assert!(command.ends_with(&format!(" {action} {saved} && exit")));
+            assert!(!command.contains("--add-dir"));
+        }
+    }
+
+    #[test]
+    fn test_codex_title() {
+        let id = "01a298af-78b8-7170-9f26-91627ffbd08a";
+        let prefix = "01a298af-78b8-7170-9f26-91627";
+        assert_eq!(codex_title(&format!("codex | {id}")), Some((id, None)));
+        assert_eq!(
+            codex_title(&format!("codex | {prefix}... | first | second")),
+            Some((prefix, Some("first | second")))
+        );
+        for other in [
+            "codex",
+            "codex | 123...",
+            "codex | 01a298af-78b8-7170-9f26-91627",
+            "codex | 01a298af-78b8-7170-9f26-91627ffbd08a...",
+            "codex | 01a298af-78b8-7170-9f26-9162*...",
+            "shell | notes",
+        ] {
+            assert_eq!(codex_title(other), None);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_codex_lookup(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("state_5.sqlite");
+        let prefix = "01a298af-78b8-7170-9f26-91627";
+        let parent = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let nested = format!("{prefix}ffbd08a");
+        let populate = async |sql: String| {
+            let output = util::command::new_command("sqlite3")
+                .arg("-noinit")
+                .arg(&database)
+                .arg(sql)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        assert!(codex_conversation(&database, prefix).await.is_err());
+        assert!(!database.exists());
+        populate(format!(
+            "CREATE TABLE threads(id TEXT PRIMARY KEY);
+             CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT);
+             INSERT INTO threads VALUES ('{parent}'), ('{child}'), ('{nested}');
+             INSERT INTO thread_spawn_edges VALUES ('{parent}','{child}'), ('{child}','{nested}');"
+        ))
+        .await;
+        assert_eq!(
+            codex_conversation(&database, &parent.to_string())
+                .await
+                .unwrap(),
+            Conversation::Saved(parent)
+        );
+        let fs = FakeFs::new(cx.executor());
+        let home = Some(temp.path().to_owned());
+        let mut session = ThreadSession {
+            terminal_id: TerminalId::new(),
+            session: Session::Codex {
+                thread_id: Some(prefix.into()),
+                named: true,
+                home: home.clone(),
+            },
+            fork_source: None,
+        };
+        let (program, conversation) = session.current(fs.clone()).await.unwrap();
+        assert!(matches!(program, Program::Codex));
+        assert_eq!(conversation, Conversation::Saved(parent));
+        let missing = Uuid::new_v4().to_string();
+        session.session = Session::Codex {
+            thread_id: Some(missing.clone()),
+            home: home.clone(),
+            named: true,
+        };
+        assert!(session.current(fs.clone()).await.is_err());
+        session.session = Session::Codex {
+            thread_id: Some(missing),
+            home,
+            named: false,
+        };
+        assert_eq!(session.current(fs).await.unwrap().1, Conversation::New);
+        populate(format!("INSERT INTO threads VALUES ('{prefix}0000000')")).await;
+        assert!(codex_conversation(&database, prefix).await.is_err());
+        assert!(codex_conversation(&database, "*").await.is_err());
     }
 
     #[test]
@@ -751,9 +1136,12 @@ mod tests {
              --settings /zed/thread.settings.json && exit"
         );
         assert_eq!(
-            test_launch(Conversation::Saved, &[])
-                .command(ShellKind::Posix)
-                .unwrap(),
+            test_launch(
+                Conversation::Saved(Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60)),
+                &[]
+            )
+            .command(ShellKind::Posix)
+            .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json && exit"
         );
@@ -771,9 +1159,12 @@ mod tests {
     #[test]
     fn test_command_leaves_a_shell_without_and_open() {
         assert_eq!(
-            test_launch(Conversation::Saved, &[])
-                .command(ShellKind::Nushell)
-                .unwrap(),
+            test_launch(
+                Conversation::Saved(Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60)),
+                &[]
+            )
+            .command(ShellKind::Nushell)
+            .unwrap(),
             " claude --resume 0f3c2a10-9d4b-4e6f-8a71-5b2c3d4e5f60 \
              --settings /zed/thread.settings.json"
         );
@@ -783,7 +1174,7 @@ mod tests {
     fn test_command_quotes_additional_directories() {
         assert_eq!(
             test_launch(
-                Conversation::Saved,
+                Conversation::Saved(Uuid::from_u128(0x0f3c2a10_9d4b_4e6f_8a71_5b2c3d4e5f60)),
                 &["/work/api", "/work/my notes", "/work/it's"]
             )
             .command(ShellKind::Fish)
@@ -983,8 +1374,8 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             <dyn Fs>::set_global(fs.clone(), cx);
             init(cx);
-            register(terminal_id, None, cx);
-            register(other_terminal_id, None, cx);
+            register(terminal_id, TerminalAgent::ClaudeCode, None, cx);
+            register(other_terminal_id, TerminalAgent::ClaudeCode, None, cx);
             forget(terminal_id, cx);
         });
         cx.run_until_parked();
@@ -1001,7 +1392,7 @@ mod tests {
         cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             init(cx);
-            register(claude_code_terminal_id, None, cx);
+            register(claude_code_terminal_id, TerminalAgent::ClaudeCode, None, cx);
 
             assert!(icon_stands_for_title_symbol(
                 claude_code_terminal_id,
@@ -1020,6 +1411,49 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_codex_changes_session_and_survives_restart(cx: &mut TestAppContext) {
+        let terminal = TerminalId::new();
+        let workspace = WorkspaceId::from_i64(19);
+        let prefix = "01a298af-78b8-7170-9f26-91627";
+        cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            init(cx);
+            register(terminal, TerminalAgent::Codex, Some(Uuid::new_v4()), cx);
+            set_last_created(Some(workspace), Some(TerminalAgent::Codex), cx);
+            record_codex_title(
+                terminal,
+                "codex | 01a298af-d369-7613-8bae-6187d... | First",
+                Some("/custom/codex".into()),
+                cx,
+            );
+            record_codex_title(
+                terminal,
+                &format!("codex | {prefix}... | Second"),
+                Some("/custom/codex".into()),
+                cx,
+            );
+            record_codex_title(terminal, "fish", None, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            init(cx);
+            assert_eq!(
+                last_created_in_workspace(workspace, cx),
+                Some(TerminalAgent::Codex)
+            );
+            assert_eq!(last_created_anywhere(cx), Some(TerminalAgent::Codex));
+            let stored = ThreadSession::new(terminal, cx).unwrap();
+            assert!(
+                matches!(stored.session, Session::Codex { thread_id: Some(id), named: true, home: Some(home) } if id == prefix && home == Path::new("/custom/codex"))
+            );
+            assert!(stored.fork_source.is_none());
+            forget(terminal, cx);
+            assert!(agent(terminal, cx).is_none());
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     async fn test_state_survives_a_restart(cx: &mut TestAppContext) {
         let kept = TerminalId::new();
         let closed = TerminalId::new();
@@ -1032,11 +1466,11 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             <dyn Fs>::set_global(fs, cx);
             init(cx);
-            register(kept, Some(fork_source), cx);
-            register(closed, Some(fork_source), cx);
+            register(kept, TerminalAgent::ClaudeCode, Some(fork_source), cx);
+            register(closed, TerminalAgent::ClaudeCode, Some(fork_source), cx);
             forget(closed, cx);
-            set_last_created(Some(other_workspace), false, cx);
-            set_last_created(Some(workspace), true, cx);
+            set_last_created(Some(other_workspace), None, cx);
+            set_last_created(Some(workspace), Some(TerminalAgent::ClaudeCode), cx);
         });
         let session = cx.update(|cx| session_id(kept, cx));
         assert!(session.is_some());
@@ -1046,14 +1480,17 @@ mod tests {
             init(cx);
             assert_eq!(session_id(kept, cx), session);
             assert_eq!(
-                cx.global::<ClaudeCodeThreads>().state.fork_sources,
+                cx.global::<TerminalAgentThreads>().state.fork_sources,
                 HashMap::from_iter([(kept.to_key_string(), fork_source)])
             );
-            assert!(!is_claude_code_thread(closed, cx));
-            assert!(last_created_in_workspace(workspace, cx));
-            assert!(!last_created_in_workspace(other_workspace, cx));
-            assert!(!last_created_in_workspace(new_workspace, cx));
-            assert!(last_created_anywhere(cx));
+            assert!(agent(closed, cx).is_none());
+            assert_eq!(
+                last_created_in_workspace(workspace, cx),
+                Some(TerminalAgent::ClaudeCode)
+            );
+            assert!(last_created_in_workspace(other_workspace, cx).is_none());
+            assert!(last_created_in_workspace(new_workspace, cx).is_none());
+            assert_eq!(last_created_anywhere(cx), Some(TerminalAgent::ClaudeCode));
         });
     }
 

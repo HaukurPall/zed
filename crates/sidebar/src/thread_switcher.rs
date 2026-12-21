@@ -98,7 +98,7 @@ impl ThreadSwitcherEntry {
             Self::Thread(entry) if entry.is_draft => IconName::Circle,
             Self::Thread(entry) => entry.icon,
             Self::Terminal(entry) => {
-                agent_ui::claude_code_thread::terminal_thread_icon(entry.metadata.terminal_id, cx)
+                agent_ui::terminal_agent::terminal_thread_icon(entry.metadata.terminal_id, cx)
             }
         }
     }

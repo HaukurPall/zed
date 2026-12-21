@@ -13,6 +13,9 @@ mod program_status;
 mod pty_info;
 pub mod terminal_settings;
 
+/// Whether programs can signal completion and blocked states via OSC 7501.
+pub const SUPPORTS_PROGRAM_STATUS: bool = cfg!(feature = "ghostty");
+
 use program_status::ProgramStatusRecords;
 pub use program_status::{
     FailedCommand, ProgramState, ProgramStatusReport, ProgressState, TerminalProgress,
@@ -2731,6 +2734,10 @@ impl Terminal {
 
     pub fn shell_kind(&self) -> ShellKind {
         self.template.shell.shell_kind(self.path_style.is_windows())
+    }
+
+    pub fn launch_env(&self, key: &str) -> Option<&str> {
+        self.template.env.get(key).map(String::as_str)
     }
 
     pub fn write_init_command_after_startup(

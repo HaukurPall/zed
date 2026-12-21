@@ -5,6 +5,7 @@ use action_log::DiffStats;
 use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use agent_settings::{AgentSettings, THREADS_LIST_MAX_WIDTH, THREADS_LIST_MIN_WIDTH};
+use agent_ui::terminal_agent::{self, TerminalAgent};
 use agent_ui::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, terminal_title_prefix,
 };
@@ -121,14 +122,13 @@ enum SerializedSidebarView {
 enum NewEntryTarget {
     LastCreatedKind,
     Terminal,
-    ClaudeCode,
+    Agent(TerminalAgent),
 }
 
 enum NewTerminal {
     Shell,
-    ClaudeCode,
-    /// A Claude Code thread with a copy of this one's conversation.
-    ClaudeCodeFork(TerminalThreadMetadata),
+    Agent(TerminalAgent),
+    Fork(TerminalThreadMetadata),
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -6941,7 +6941,7 @@ impl Sidebar {
                 None => (None, display_title, terminal.highlight_positions.clone()),
             };
         let icon_char = icon_char.filter(|icon_char| {
-            !agent_ui::claude_code_thread::icon_stands_for_title_symbol(
+            !terminal_agent::icon_stands_for_title_symbol(
                 terminal.metadata.terminal_id,
                 icon_char,
                 cx,
@@ -6950,7 +6950,7 @@ impl Sidebar {
 
         let terminal_item = ThreadItem::new(id, title)
             .base_bg(sidebar_bg)
-            .icon(agent_ui::claude_code_thread::terminal_thread_icon(
+            .icon(terminal_agent::terminal_thread_icon(
                 terminal.metadata.terminal_id,
                 cx,
             ))
@@ -7018,13 +7018,11 @@ impl Sidebar {
         let sidebar = cx.weak_entity();
         // The agent panel of a closed workspace is not there yet when the
         // workspace has just been opened.
-        let fork_original = match &terminal.workspace {
-            ThreadEntryWorkspace::Open(workspace)
-                if agent_ui::claude_code_thread::is_claude_code_thread(terminal_id, cx) =>
-            {
-                Some((workspace.clone(), terminal.metadata.clone()))
+        let fork_original = match (&terminal.workspace, terminal_agent::agent(terminal_id, cx)) {
+            (ThreadEntryWorkspace::Open(workspace), Some(agent)) => {
+                Some((workspace.clone(), terminal.metadata.clone(), agent))
             }
-            ThreadEntryWorkspace::Open(_) | ThreadEntryWorkspace::Closed { .. } => None,
+            _ => None,
         };
 
         right_click_menu(context_menu_id)
@@ -7033,7 +7031,7 @@ impl Sidebar {
                 let sidebar = sidebar.clone();
                 let rename_title = rename_title.clone();
                 let fork_original = fork_original.clone();
-                ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                ContextMenu::build(window, cx, move |menu, _window, cx| {
                     menu.entry("Rename Title", None, {
                         let sidebar = sidebar.clone();
                         move |window, cx| {
@@ -7052,13 +7050,20 @@ impl Sidebar {
                     })
                     .when_some(
                         fork_original,
-                        |menu, (workspace, original)| {
+                        |menu, (workspace, original, agent)| {
+                            if !agent
+                                .can_fork_in_terminal(workspace.read(cx).project().read(cx), cx)
+                            {
+                                return menu.item(
+                                    ContextMenuEntry::new("Use /fork in Codex").disabled(true),
+                                );
+                            }
                             menu.entry("Fork Thread", None, move |window, cx| {
                                 sidebar
                                     .update(cx, |sidebar, cx| {
                                         sidebar.create_new_terminal(
                                             &workspace,
-                                            NewTerminal::ClaudeCodeFork(original.clone()),
+                                            NewTerminal::Fork(original.clone()),
                                             window,
                                             cx,
                                         );
@@ -7169,7 +7174,24 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.create_entry_in_selected_group(NewEntryTarget::ClaudeCode, window, cx);
+        self.create_entry_in_selected_group(
+            NewEntryTarget::Agent(TerminalAgent::ClaudeCode),
+            window,
+            cx,
+        );
+    }
+
+    fn new_codex_thread(
+        &mut self,
+        _: &agent_ui::NewCodexThread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_entry_in_selected_group(
+            NewEntryTarget::Agent(TerminalAgent::Codex),
+            window,
+            cx,
+        );
     }
 
     fn create_entry_in_selected_group(
@@ -7205,8 +7227,8 @@ impl Sidebar {
             NewEntryTarget::Terminal => {
                 self.create_new_terminal(workspace, NewTerminal::Shell, window, cx)
             }
-            NewEntryTarget::ClaudeCode => {
-                self.create_new_terminal(workspace, NewTerminal::ClaudeCode, window, cx)
+            NewEntryTarget::Agent(agent) => {
+                self.create_new_terminal(workspace, NewTerminal::Agent(agent), window, cx)
             }
         }
     }
@@ -7413,8 +7435,8 @@ impl Sidebar {
             return;
         }
 
-        if self.should_create_claude_code_thread_for_workspace(workspace, cx) {
-            self.create_new_terminal(workspace, NewTerminal::ClaudeCode, window, cx);
+        if let Some(agent) = self.terminal_agent_for_workspace(workspace, cx) {
+            self.create_new_terminal(workspace, NewTerminal::Agent(agent), window, cx);
         } else if self.should_create_terminal_for_workspace(workspace, cx) {
             self.create_new_terminal(workspace, NewTerminal::Shell, window, cx);
         } else {
@@ -7422,19 +7444,16 @@ impl Sidebar {
         }
     }
 
-    fn should_create_claude_code_thread_for_workspace(
+    fn terminal_agent_for_workspace(
         &self,
         workspace: &Entity<Workspace>,
         cx: &App,
-    ) -> bool {
+    ) -> Option<TerminalAgent> {
         workspace
             .read(cx)
-            .panel::<AgentPanel>(cx)
-            .is_some_and(|panel| {
-                panel
-                    .read(cx)
-                    .should_create_claude_code_thread_for_new_entry(cx)
-            })
+            .panel::<AgentPanel>(cx)?
+            .read(cx)
+            .terminal_agent_for_new_entry(cx)
     }
 
     fn should_create_terminal_for_workspace(
@@ -7512,10 +7531,14 @@ impl Sidebar {
                         NewTerminal::Shell => {
                             panel.new_terminal(Some(workspace), source, window, cx)
                         }
-                        NewTerminal::ClaudeCode => {
-                            panel.new_claude_code_thread(Some(workspace), source, window, cx)
-                        }
-                        NewTerminal::ClaudeCodeFork(original) => panel.fork_claude_code_thread(
+                        NewTerminal::Agent(agent) => panel.new_terminal_agent_thread(
+                            agent,
+                            Some(workspace),
+                            source,
+                            window,
+                            cx,
+                        ),
+                        NewTerminal::Fork(original) => panel.fork_terminal_agent_thread(
                             &original,
                             Some(workspace),
                             source,
@@ -8479,6 +8502,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::new_thread_in_group))
             .on_action(cx.listener(Self::new_terminal_thread))
             .on_action(cx.listener(Self::new_claude_code_thread))
+            .on_action(cx.listener(Self::new_codex_thread))
             .on_action(cx.listener(Self::toggle_archive))
             .on_action(cx.listener(Self::focus_sidebar_filter))
             .on_action(cx.listener(Self::on_toggle_thread_switcher))
