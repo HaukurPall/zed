@@ -262,6 +262,7 @@ pub struct AgentSettings {
 #[derive(Clone, Copy, Debug)]
 pub struct ThreadsSidebarSettings {
     pub auto_open: bool,
+    pub show_codex_subagents: bool,
     pub position: SidebarDockPosition,
     pub default_width: Pixels,
 }
@@ -777,6 +778,7 @@ impl Settings for AgentSettings {
             max_idle_retained_threads: agent.max_idle_retained_threads.unwrap(),
             threads_sidebar: ThreadsSidebarSettings {
                 auto_open: threads_sidebar.auto_open.unwrap(),
+                show_codex_subagents: threads_sidebar.show_codex_subagents.unwrap(),
                 position: threads_sidebar.position.unwrap(),
                 // Clamped once here so that every reader gets a width the sidebar can
                 // actually hold, rather than each call site having to remember to.
@@ -1215,6 +1217,22 @@ mod tests {
             );
             assert_eq!(settings.default_width, px(640.), "{content}");
             assert!(settings.threads_sidebar.auto_open, "{content}");
+            assert!(!settings.threads_sidebar.show_codex_subagents, "{content}");
+        }
+
+        for (value, expected) in [("true", true), ("false", false), ("null", false)] {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    &format!(r#"{{"agent":{{"threads_sidebar":{{"show_codex_subagents":{value}}}}}}}"#),
+                    cx,
+                ).expect("user settings load");
+            });
+            assert_eq!(
+                AgentSettings::get_global(cx)
+                    .threads_sidebar
+                    .show_codex_subagents,
+                expected
+            );
         }
 
         for (value, expected) in [("false", false), ("true", true), ("null", true)] {

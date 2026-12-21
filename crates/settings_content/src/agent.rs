@@ -45,6 +45,9 @@ pub struct ThreadsSidebarSettingsContent {
     ///
     /// Default: true
     pub auto_open: Option<bool>,
+    /// Poll the local Codex daemon for active subagents every five seconds.
+    /// Connections update shared daemon client metadata. Disabled by default.
+    pub show_codex_subagents: Option<bool>,
     /// Where to position the threads sidebar.
     ///
     /// Default: left

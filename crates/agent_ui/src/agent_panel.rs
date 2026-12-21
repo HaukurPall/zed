@@ -1106,7 +1106,7 @@ struct AgentTerminal {
     last_observed_program: Option<String>,
     subagents: Option<terminal_agent::SubagentCounts>,
     #[cfg(unix)]
-    _subagent_poll: Option<Task<()>>,
+    subagent_poll: Option<Task<()>>,
     working_directory: Option<PathBuf>,
     created_at: DateTime<Utc>,
     has_notification: bool,
@@ -1725,6 +1725,12 @@ impl AgentPanel {
 
         let _settings_subscription = cx.observe_global::<SettingsStore>(|this, cx| {
             this.cleanup_retained_threads(cx);
+            for entry in this.terminals.values_mut() {
+                let terminal = entry.view.read(cx).terminal().read(cx);
+                let live_title = terminal.is_pty()
+                    && terminal_agent::codex_title(&terminal.breadcrumb_text).is_some();
+                Self::update_subagent_poll(entry, live_title, cx);
+            }
         });
 
         cx.on_release(|this, cx| {
@@ -2648,6 +2654,26 @@ impl AgentPanel {
         input
     }
 
+    fn update_subagent_poll(entry: &mut AgentTerminal, live_title: bool, cx: &mut Context<Self>) {
+        let id = entry.terminal_id;
+        // A restored ID can outlive the daemon. Wait for the TUI's live title.
+        let enabled = live_title
+            && AgentSettings::get_global(cx)
+                .threads_sidebar
+                .show_codex_subagents
+            && terminal_agent::agent(id, cx) == Some(TerminalAgent::Codex);
+        if entry.subagents.is_some() && (!enabled || terminal_agent::codex_root(id, cx).is_none()) {
+            entry.subagents = None;
+            cx.emit(AgentPanelEvent::EntryChanged);
+        }
+        #[cfg(unix)]
+        if !enabled {
+            entry.subagent_poll = None;
+        } else if entry.subagent_poll.is_none() {
+            entry.subagent_poll = Some(Self::poll_codex_subagents(id, cx));
+        }
+    }
+
     #[cfg(unix)]
     fn poll_codex_subagents(terminal_id: TerminalId, cx: &mut Context<Self>) -> Task<()> {
         use gpui::FutureExt as _;
@@ -2739,18 +2765,13 @@ impl AgentPanel {
                     if matches!(event, TerminalEvent::BreadcrumbsChanged) {
                         let terminal = terminal.read(cx);
                         let title = terminal.breadcrumb_text.clone();
-                        let is_pty = terminal.is_pty();
+                        let live_title = terminal.is_pty() && terminal_agent::codex_title(&title).is_some();
                         let home = terminal.launch_env("CODEX_HOME").map(PathBuf::from);
                         terminal_agent::record_codex_title(terminal_id, &title, home, cx);
-                        // A different conversation can have the same display name.
-                        if let Some(entry) = this.terminals.get_mut(&terminal_id)
-                            && entry.subagents.is_some()
-                            && terminal_agent::codex_root(terminal_id, cx).is_none()
-                        {
-                            entry.subagents = None;
-                            cx.emit(AgentPanelEvent::EntryChanged);
+                        if let Some(entry) = this.terminals.get_mut(&terminal_id) {
+                            Self::update_subagent_poll(entry, live_title, cx);
                         }
-                        if is_pty && terminal_agent::codex_title(&title).is_some()
+                        if live_title
                             && let Some(task) = terminal_agent::resolve_codex_session(terminal_id, false, cx)
                         {
                             task.detach_and_log_err(cx);
@@ -2805,9 +2826,7 @@ impl AgentPanel {
             last_observed_program: None,
             subagents: None,
             #[cfg(unix)]
-            _subagent_poll: (terminal_entity.read(cx).is_pty()
-                && terminal_agent::agent(terminal_id, cx) == Some(TerminalAgent::Codex))
-            .then(|| Self::poll_codex_subagents(terminal_id, cx)),
+            subagent_poll: None,
             working_directory,
             created_at: created_at.unwrap_or_else(Utc::now),
             has_notification: false,
@@ -9036,6 +9055,51 @@ mod tests {
         panel.read_with(&cx, |panel, _| {
             assert!(panel.terminals.get(&id).unwrap().subagents.is_none());
         });
+        #[cfg(unix)]
+        {
+            let set_badge = |enabled: bool, cx: &mut VisualTestContext| {
+                cx.update(|_, cx| {
+                    SettingsStore::update_global(cx, |store, cx| {
+                        store.set_user_settings(
+                            &format!(r#"{{"agent":{{"threads_sidebar":{{"show_codex_subagents":{enabled}}}}}}}"#),
+                            cx,
+                        ).unwrap();
+                    });
+                });
+            };
+            // Simulate a live title without starting a shell or contacting a real daemon.
+            panel.update(&mut cx, |panel, cx| {
+                let entry = panel.terminals.get_mut(&id).unwrap();
+                AgentPanel::update_subagent_poll(entry, true, cx);
+                assert!(entry.subagent_poll.is_none());
+            });
+            set_badge(true, &mut cx);
+            panel.update(&mut cx, |panel, cx| {
+                let entry = panel.terminals.get_mut(&id).unwrap();
+                assert!(entry.subagent_poll.is_none());
+                AgentPanel::update_subagent_poll(entry, true, cx);
+                assert!(entry.subagent_poll.is_some());
+                entry.subagents = Some(terminal_agent::SubagentCounts {
+                    active: 1,
+                    waiting_for_approval: 0,
+                });
+                AgentPanel::update_subagent_poll(entry, true, cx);
+                assert!(
+                    entry.subagents.is_none(),
+                    "unresolved root must clear the badge"
+                );
+                entry.subagents = Some(terminal_agent::SubagentCounts {
+                    active: 1,
+                    waiting_for_approval: 0,
+                });
+            });
+            set_badge(false, &mut cx);
+            panel.read_with(&cx, |panel, _| {
+                let entry = panel.terminals.get(&id).unwrap();
+                assert!(entry.subagent_poll.is_none());
+                assert!(entry.subagents.is_none());
+            });
+        }
         cx.dispatch_action(crate::ForkCodexThread);
         cx.run_until_parked();
         panel.read_with(&cx, |panel, _| {

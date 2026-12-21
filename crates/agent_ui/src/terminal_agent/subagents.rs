@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use async_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
-use collections::HashSet;
+use collections::{HashMap, HashSet};
 use futures::StreamExt as _;
 use gpui::App;
 use serde::Deserialize;
@@ -40,6 +40,8 @@ struct Page {
 #[derive(Deserialize)]
 struct Thread {
     id: Uuid,
+    #[serde(rename = "parentThreadId")]
+    parent: Uuid,
     status: Status,
 }
 
@@ -101,7 +103,9 @@ pub(crate) async fn counts(socket: &Path, root: Uuid) -> Result<SubagentCounts> 
         .await?;
 
     let mut cursor = None::<String>;
+    let mut children: HashMap<Uuid, Vec<Uuid>> = HashMap::default();
     let mut seen = HashSet::default();
+    seen.insert(root);
     let mut cursors = HashSet::default();
     let mut counts = SubagentCounts::default();
     let mut id = 2;
@@ -120,6 +124,7 @@ pub(crate) async fn counts(socket: &Path, root: Uuid) -> Result<SubagentCounts> 
         let page: Page = serde_json::from_value(result)?;
         for thread in page.data {
             ensure!(seen.insert(thread.id), "Duplicate Codex subagent");
+            children.entry(thread.parent).or_default().push(thread.id);
             if let Status::Active { flags } = thread.status {
                 counts.active += 1;
                 if flags.iter().any(|flag| flag == "waitingOnApproval") {
@@ -135,6 +140,17 @@ pub(crate) async fn counts(socket: &Path, root: Uuid) -> Result<SubagentCounts> 
         id += 1;
     }
     connection.close(None).await?;
+    // Older daemons can ignore ancestorThreadId. A parent may be on a later page.
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        if let Some(ids) = children.remove(&parent) {
+            pending.extend(ids);
+        }
+    }
+    ensure!(
+        children.is_empty(),
+        "Codex returned an incomplete or unrelated subagent tree"
+    );
     Ok(counts)
 }
 
@@ -145,10 +161,23 @@ mod tests {
 
     #[test]
     fn test_subagent_pages() {
-        let active = json!({"id": Uuid::new_v4(), "status": {"type":"active", "activeFlags":[]}});
-        let waiting = json!({"id": Uuid::new_v4(), "status": {"type":"active", "activeFlags":["waitingOnApproval"]}});
-        let idle = json!({"id": Uuid::new_v4(), "status": {"type":"idle"}});
-        let missing_flags = json!({"id": Uuid::new_v4(), "status": {"type":"active"}});
+        let root = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let row = |id: Uuid, parent: Uuid, status: Value| json!({"id": id, "parentThreadId": parent, "status": status});
+        let active = row(
+            Uuid::new_v4(),
+            child,
+            json!({"type":"active", "activeFlags":[]}),
+        );
+        let waiting = row(
+            child,
+            root,
+            json!({"type":"active", "activeFlags":["waitingOnApproval"]}),
+        );
+        let idle = row(Uuid::new_v4(), root, json!({"type":"idle"}));
+        let unrelated = row(child, Uuid::new_v4(), json!({"type":"idle"}));
+        let cycle = row(child, child, json!({"type":"idle"}));
+        let missing_flags = row(child, root, json!({"type":"active"}));
         for (last_page, expected) in [
             (
                 json!({"data":[waiting, idle], "nextCursor":null}),
@@ -157,13 +186,14 @@ mod tests {
                     waiting_for_approval: 1,
                 }),
             ),
-            (json!({"data":[active], "nextCursor":null}), None),
+            (json!({"data":[unrelated], "nextCursor":null}), None),
+            (json!({"data":[cycle], "nextCursor":null}), None),
+            (json!({"data":[waiting, active], "nextCursor":null}), None),
             (json!({"data":[missing_flags], "nextCursor":null}), None),
             (json!({"data":[], "nextCursor":"next"}), None),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("codex.sock");
-            let root = Uuid::new_v4();
             let listener = UnixListener::bind(&path).unwrap();
             let server = async {
                 let (stream, _) = listener.accept().await.unwrap();

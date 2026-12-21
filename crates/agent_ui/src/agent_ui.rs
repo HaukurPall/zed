@@ -1225,6 +1225,7 @@ mod tests {
             max_idle_retained_threads: 5,
             threads_sidebar: agent_settings::ThreadsSidebarSettings {
                 auto_open: true,
+                show_codex_subagents: false,
                 default_width: px(300.),
                 position: settings::SidebarDockPosition::Left,
             },
