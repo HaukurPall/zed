@@ -58,6 +58,7 @@ pub struct ThreadItem {
     custom_icon_from_external_svg: Option<SharedString>,
     title: SharedString,
     title_slot: Option<AnyElement>,
+    badge_slot: Option<AnyElement>,
     title_label_color: Option<Color>,
     title_generating: bool,
     highlight_positions: Vec<usize>,
@@ -92,6 +93,7 @@ impl ThreadItem {
             custom_icon_from_external_svg: None,
             title: title.into(),
             title_slot: None,
+            badge_slot: None,
             title_label_color: None,
             title_generating: false,
             highlight_positions: Vec::new(),
@@ -165,6 +167,11 @@ impl ThreadItem {
 
     pub fn title_label_color(mut self, color: Color) -> Self {
         self.title_label_color = Some(color);
+        self
+    }
+
+    pub fn badge_slot(mut self, element: impl IntoElement) -> Self {
+        self.badge_slot = Some(element.into_any_element());
         self
     }
 
@@ -462,6 +469,7 @@ impl RenderOnce for ThreadItem {
                             .flex_1()
                             .gap_1p5()
                             .child(icon)
+                            .children(self.badge_slot)
                             .child(title_label),
                     )
                     .when(self.is_truncated && opaque_window, |this| {
@@ -996,6 +1004,8 @@ mod tests {
         });
         let (view, cx) = cx.add_window_view(|_, _| ThreadItemTestView { clicks: 0 });
         let action_bounds = cx.debug_bounds("ACTION_SLOT").expect("action bounds");
+        let badge = cx.debug_bounds("BADGE_SLOT").expect("badge bounds");
+        assert!(badge.right() < action_bounds.left());
         let position = point(action_bounds.left() + px(2.), action_bounds.center().y);
         cx.simulate_mouse_move(position, None, Modifiers::default());
         let before = painted_backgrounds(cx);
@@ -1022,6 +1032,7 @@ mod tests {
             div().size_full().p(px(20.)).child(
                 div().w(px(400.)).child(
                     ThreadItem::new("thread", "Thread")
+                        .badge_slot(div().debug_selector(|| "BADGE_SLOT".to_owned()).child("2"))
                         .hovered(true)
                         .action_slot(
                             div()

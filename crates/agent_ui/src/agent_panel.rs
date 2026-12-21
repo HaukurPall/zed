@@ -254,6 +254,7 @@ pub struct AgentPanelTerminalInfo {
     pub working_directory: Option<PathBuf>,
     /// What the program in the terminal reports about its work.
     pub status: AgentThreadStatus,
+    pub subagents: Option<terminal_agent::SubagentCounts>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1103,6 +1104,9 @@ struct AgentTerminal {
     last_known_title: String,
     last_known_terminal_title: String,
     last_observed_program: Option<String>,
+    subagents: Option<terminal_agent::SubagentCounts>,
+    #[cfg(unix)]
+    _subagent_poll: Option<Task<()>>,
     working_directory: Option<PathBuf>,
     created_at: DateTime<Utc>,
     has_notification: bool,
@@ -2644,6 +2648,56 @@ impl AgentPanel {
         input
     }
 
+    #[cfg(unix)]
+    fn poll_codex_subagents(terminal_id: TerminalId, cx: &mut Context<Self>) -> Task<()> {
+        use gpui::FutureExt as _;
+        use terminal_agent::subagents;
+
+        cx.spawn(async move |panel, cx| {
+            let mut failed = false;
+            loop {
+                let target = cx.update(|cx| subagents::target(terminal_id, cx));
+                if let Some((socket, root)) = target {
+                    let result = cx
+                        .background_spawn(async move { subagents::counts(&socket, root).await })
+                        .with_timeout(Duration::from_secs(2), cx.background_executor())
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .flatten();
+                    let counts = match result {
+                        Ok(counts) => {
+                            failed = false;
+                            (counts.active > 0).then_some(counts)
+                        }
+                        Err(error) => {
+                            if !failed {
+                                log::warn!("Could not read Codex subagents: {error:#}");
+                                failed = true;
+                            }
+                            None
+                        }
+                    };
+                    if panel
+                        .update(cx, |panel, cx| {
+                            if let Some(terminal) = panel.terminals.get_mut(&terminal_id)
+                                && terminal.subagents != counts
+                                && terminal_agent::codex_root(terminal_id, cx) == Some(root)
+                            {
+                                terminal.subagents = counts;
+                                cx.emit(AgentPanelEvent::EntryChanged);
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                // The parent can be idle while a child still has work to do.
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+            }
+        })
+    }
+
     fn insert_terminal(
         &mut self,
         terminal_id: TerminalId,
@@ -2688,6 +2742,14 @@ impl AgentPanel {
                         let is_pty = terminal.is_pty();
                         let home = terminal.launch_env("CODEX_HOME").map(PathBuf::from);
                         terminal_agent::record_codex_title(terminal_id, &title, home, cx);
+                        // A different conversation can have the same display name.
+                        if let Some(entry) = this.terminals.get_mut(&terminal_id)
+                            && entry.subagents.is_some()
+                            && terminal_agent::codex_root(terminal_id, cx).is_none()
+                        {
+                            entry.subagents = None;
+                            cx.emit(AgentPanelEvent::EntryChanged);
+                        }
                         if is_pty && terminal_agent::codex_title(&title).is_some()
                             && let Some(task) = terminal_agent::resolve_codex_session(terminal_id, false, cx)
                         {
@@ -2741,6 +2803,11 @@ impl AgentPanel {
             last_known_title: last_known_terminal_title.clone(),
             last_known_terminal_title,
             last_observed_program: None,
+            subagents: None,
+            #[cfg(unix)]
+            _subagent_poll: (terminal_entity.read(cx).is_pty()
+                && terminal_agent::agent(terminal_id, cx) == Some(TerminalAgent::Codex))
+            .then(|| Self::poll_codex_subagents(terminal_id, cx)),
             working_directory,
             created_at: created_at.unwrap_or_else(Utc::now),
             has_notification: false,
@@ -3841,6 +3908,7 @@ impl AgentPanel {
                 custom_title: terminal.custom_title(cx),
                 working_directory: terminal.working_directory.clone(),
                 status: terminal_thread_status(terminal.view.read(cx).terminal().read(cx).status()),
+                subagents: terminal.subagents,
             })
             .collect()
     }
@@ -8951,6 +9019,22 @@ mod tests {
             );
             assert!(!TerminalAgent::Codex.can_fork_in_terminal(panel.project.read(cx), cx));
             assert!(TerminalAgent::ClaudeCode.can_fork_in_terminal(panel.project.read(cx), cx));
+        });
+        panel.update(&mut cx, |panel, _| {
+            panel.terminals.get_mut(&id).unwrap().subagents =
+                Some(terminal_agent::SubagentCounts {
+                    active: 2,
+                    waiting_for_approval: 1,
+                });
+        });
+        terminal.update(&mut cx, |terminal, cx| {
+            terminal.breadcrumb_text =
+                format!("codex | {} | Compare results", uuid::Uuid::new_v4());
+            cx.emit(TerminalEvent::BreadcrumbsChanged);
+        });
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.terminals.get(&id).unwrap().subagents.is_none());
         });
         cx.dispatch_action(crate::ForkCodexThread);
         cx.run_until_parked();

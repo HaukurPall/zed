@@ -374,6 +374,7 @@ struct TerminalEntry {
     worktrees: Vec<ThreadItemWorktreeInfo>,
     has_notification: bool,
     status: AgentThreadStatus,
+    subagents: Option<terminal_agent::SubagentCounts>,
     highlight_positions: Vec<usize>,
 }
 
@@ -1664,14 +1665,15 @@ impl Sidebar {
 
         let groups = mw.project_groups(cx);
         let mut live_notified_terminal_ids: HashSet<TerminalId> = HashSet::new();
-        let mut live_terminal_statuses: HashMap<TerminalId, AgentThreadStatus> = HashMap::new();
+        let mut live_terminal_statuses = HashMap::new();
         for workspace in &workspaces {
             if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                 for terminal in agent_panel.read(cx).terminals(cx) {
                     if terminal.has_notification {
                         live_notified_terminal_ids.insert(terminal.id);
                     }
-                    live_terminal_statuses.insert(terminal.id, terminal.status);
+                    live_terminal_statuses
+                        .insert(terminal.id, (terminal.status, terminal.subagents));
                 }
             }
         }
@@ -1737,7 +1739,7 @@ impl Sidebar {
                     let has_notification =
                         live_notified_terminal_ids.contains(&metadata.terminal_id);
                     // Terminals that aren't open have no live status.
-                    let status = live_terminal_statuses
+                    let (status, subagents) = live_terminal_statuses
                         .get(&metadata.terminal_id)
                         .copied()
                         .unwrap_or_default();
@@ -1747,6 +1749,7 @@ impl Sidebar {
                         worktrees,
                         has_notification,
                         status,
+                        subagents,
                         highlight_positions: Vec::new(),
                     }
                 };
@@ -6971,6 +6974,47 @@ impl Sidebar {
             .timestamp(timestamp)
             .notified(terminal.has_notification)
             .status(terminal.displayed_status())
+            .when_some(terminal.subagents, |item, counts| {
+                let color = if counts.waiting_for_approval > 0 {
+                    Color::Warning
+                } else {
+                    Color::Muted
+                };
+                let mut tooltip = if counts.active == 1 {
+                    "1 active subagent".to_string()
+                } else {
+                    format!("{} active subagents", counts.active)
+                };
+                if counts.waiting_for_approval > 0 {
+                    tooltip.push_str(&format!(
+                        ", {} awaiting approval",
+                        counts.waiting_for_approval
+                    ));
+                }
+                item.badge_slot(
+                    h_flex()
+                        .id(format!(
+                            "codex-subagents-{}-{}",
+                            counts.active, counts.waiting_for_approval
+                        ))
+                        .flex_none()
+                        .gap_0p5()
+                        .rounded_sm()
+                        .px_1()
+                        .bg(button_hover_bg)
+                        .child(
+                            Icon::new(IconName::UserGroup)
+                                .size(IconSize::XSmall)
+                                .color(color),
+                        )
+                        .child(
+                            Label::new(counts.active.to_string())
+                                .size(LabelSize::Small)
+                                .color(color),
+                        )
+                        .tooltip(Tooltip::text(tooltip)),
+                )
+            })
             .highlight_positions(highlight_positions)
             .selected(is_active)
             .focused(is_focused)

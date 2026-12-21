@@ -23,6 +23,15 @@ use workspace::{DismissDecision, ModalView, Workspace, WorkspaceId};
 
 use crate::TerminalId;
 
+#[cfg(unix)]
+pub(crate) mod subagents;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubagentCounts {
+    pub active: usize,
+    pub waiting_for_approval: usize,
+}
+
 // Keep the original data readable by older builds.
 const LEGACY_STATE_KEY: &str = "agent_panel__claude_code_threads";
 const STATE_KEY: &str = "agent_panel__terminal_agents";
@@ -158,6 +167,13 @@ fn session(terminal_id: TerminalId, cx: &App) -> Option<&Session> {
         .state
         .sessions
         .get(&terminal_id.to_key_string())
+}
+
+pub(crate) fn codex_root(terminal_id: TerminalId, cx: &App) -> Option<Uuid> {
+    match session(terminal_id, cx)? {
+        Session::Codex { root_id, .. } => *root_id,
+        Session::ClaudeCode(_) => None,
+    }
 }
 
 pub fn agent(terminal_id: TerminalId, cx: &App) -> Option<TerminalAgent> {
@@ -1244,6 +1260,8 @@ mod tests {
             init(cx);
             register(terminal, TerminalAgent::Codex, None, cx);
             record_codex_title(terminal, &title, home.clone(), cx);
+            #[cfg(unix)]
+            assert!(subagents::target(terminal, cx).is_none());
             let task = resolve_codex_session(terminal, false, cx).unwrap();
             record_codex_title(terminal, &format!("codex | {child}"), home.clone(), cx);
             task
@@ -1262,6 +1280,15 @@ mod tests {
         let cached = cx.update(|cx| {
             init(cx);
             assert!(resolve_codex_session(terminal, true, cx).is_none());
+            #[cfg(unix)]
+            assert_eq!(
+                subagents::target(terminal, cx),
+                Some((
+                    temp.path()
+                        .join("app-server-control/app-server-control.sock"),
+                    parent
+                ))
+            );
             ThreadSession::new(terminal, cx).unwrap()
         });
         let missing = Uuid::new_v4().to_string();
