@@ -547,6 +547,7 @@ impl Launch {
     }
 
     pub(crate) fn command(&self, shell_kind: ShellKind) -> Result<String> {
+        let separator = shell_kind.sequential_and_commands_separator();
         // A leading space keeps the launch out of fish's history.
         let mut command = match &self.program {
             Program::ClaudeCode {
@@ -574,11 +575,20 @@ impl Launch {
                 command
             }
             Program::Codex => {
-                // Ghostty reports status via OSC 7501. A BEL would notify twice.
                 let title = shell_kind
                     .try_quote(r#"tui.terminal_title=["app-name","thread-id","thread-name"]"#)
                     .context("Cannot quote the Codex title setting for this shell")?;
-                let mut command = format!(" codex -c {title}");
+                // Keep the daemon's status JSON out of the terminal, but show errors.
+                let redirect = match shell_kind {
+                    ShellKind::Fish | ShellKind::Posix => " >/dev/null",
+                    _ => "",
+                };
+                // The -c overrides skip daemon discovery. A private server can't
+                // resume a thread still held by the shared server.
+                let mut command = format!(
+                    " codex app-server daemon start{redirect} {separator} codex --remote unix:// -c {title}"
+                );
+                // Ghostty reports status via OSC 7501. A BEL would notify twice.
                 if terminal::SUPPORTS_PROGRAM_STATUS {
                     command.push_str(" -c tui.notifications=false");
                 }
@@ -592,7 +602,7 @@ impl Launch {
             }
         };
         // Leave a shell open on failure so the error can be read.
-        if shell_kind.sequential_and_commands_separator() == "&&" {
+        if separator == "&&" {
             command.push_str(" && exit");
         }
         Ok(command)
@@ -1012,26 +1022,30 @@ mod tests {
     #[test]
     fn test_codex_commands() {
         let saved = Uuid::new_v4();
-        let command = |conversation| {
-            Launch {
+        let notifications = if terminal::SUPPORTS_PROGRAM_STATUS {
+            " -c tui.notifications=false"
+        } else {
+            ""
+        };
+        for (conversation, action) in [
+            (Conversation::New, String::new()),
+            (Conversation::Saved(saved), format!(" resume {saved}")),
+            (Conversation::CopyOf(saved), format!(" fork {saved}")),
+        ] {
+            let command = Launch {
                 program: Program::Codex,
                 conversation,
                 additional_directories: vec!["/work/one".into(), "/work/my notes".into()],
             }
             .command(ShellKind::Fish)
-            .unwrap()
-        };
-        let new = command(Conversation::New);
-        assert!(new.starts_with(" codex -c "), "{new}");
-        assert!(new.contains("thread-id"));
-        assert!(!new.contains("--add-dir"), "{new}");
-        for (conversation, action) in [
-            (Conversation::Saved(saved), "resume"),
-            (Conversation::CopyOf(saved), "fork"),
-        ] {
-            let command = command(conversation);
-            assert!(command.ends_with(&format!(" {action} {saved} && exit")));
-            assert!(!command.contains("--add-dir"));
+            .unwrap();
+            assert_eq!(
+                command,
+                format!(
+                    " codex app-server daemon start >/dev/null && codex --remote unix:// \
+                     -c 'tui.terminal_title=[\"app-name\",\"thread-id\",\"thread-name\"]'{notifications}{action} && exit"
+                )
+            );
         }
     }
 

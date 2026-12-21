@@ -8770,7 +8770,7 @@ mod tests {
         let [command] = commands.as_slice() else {
             panic!("expected a single command")
         };
-        assert!(command.starts_with(" codex -c "), "{command}");
+        assert!(command.contains("codex --remote unix:// -c "), "{command}");
         assert!(!command.contains("--add-dir"), "{command}");
         assert!(!command.contains("/project"));
         assert!(!command.contains("/other"));
