@@ -2,8 +2,10 @@ use super::{HoverTarget, HoveredWord, TerminalView};
 use anyhow::Result;
 use editor::items::open_resolved_target;
 use gpui::{Context, Task, TaskExt, WeakEntity, Window};
+use settings::Settings;
 use std::path::PathBuf;
-use terminal::PathLikeTarget;
+use terminal::{PathLikeTarget, terminal_settings::TerminalSettings};
+use util::paths::component_matches_ignore_ascii_case;
 use workspace::path_link::PathMatching;
 #[cfg(not(test))]
 use workspace::path_link::resolve_open_target;
@@ -150,6 +152,23 @@ fn possibly_open_target(
             return Ok(None);
         };
 
+        let path = open_target.path();
+        if open_target.is_file()
+            && path.row.is_none()
+            && path.column.is_none()
+            && let Some(extension) = path.path.extension().filter(|ext| !ext.is_empty())
+            && workspace.read_with(cx, |workspace, cx| {
+                workspace.project().read(cx).is_local()
+                    && TerminalSettings::get_global(cx)
+                        .open_with_system
+                        .iter()
+                        .any(|name| component_matches_ignore_ascii_case(extension, name))
+            })?
+        {
+            cx.update(|_, cx| cx.open_with_system(&path.path))?;
+            return Ok(Some(open_target));
+        }
+
         let opened = open_resolved_target(&workspace, &open_target, cx).await?;
         Ok(opened.then_some(open_target))
     })
@@ -167,7 +186,7 @@ mod tests {
         terminal_settings::{AlternateScroll, CursorShape},
     };
     use util::path;
-    use util::paths::PathStyle;
+    use util::paths::{PathStyle, PathWithPosition};
     use workspace::{AppState, MultiWorkspace};
 
     async fn init_test(
@@ -317,8 +336,8 @@ mod tests {
         };
 
         assert_eq!(
-            open_target.path().path,
-            Path::new(tooltip),
+            open_target.path(),
+            &PathWithPosition::parse_str(tooltip),
             "Open target path mismatch at {file}:{line}:"
         );
 
@@ -468,6 +487,57 @@ mod tests {
             }
             $($tests);+
         } }
+    }
+
+    #[gpui::test]
+    async fn open_with_system_only_for_configured_file_extensions(cx: &mut TestAppContext) {
+        let mut settings_cx = cx.clone();
+        test_path_likes!(
+            cx,
+            vec![(
+                path!("/"),
+                json!({
+                    "outside.wav": "",
+                    "test": {
+                        "clip.WAV": "",
+                        "notes.txt": "",
+                        "folder.wav": {},
+                    },
+                })
+            )],
+            vec![path!("/test")],
+            {
+                test!("clip.WAV", "/test/clip.WAV", "/test");
+                assert_eq!(settings_cx.opened_path(), None);
+
+                settings_cx.update_global(|store: &mut settings::SettingsStore, cx| {
+                    store
+                        .set_user_settings(r#"{"terminal":{"open_with_system":["wav"]}}"#, cx)
+                        .expect("terminal settings must parse");
+                });
+                test!("notes.txt", "/test/notes.txt", "/test");
+                test!("folder.wav", "/test/folder.wav", "/test");
+                test!("clip.WAV:2:1", "/test/clip.WAV:2:1", "/test");
+                assert_eq!(settings_cx.opened_path(), None);
+
+                test!("clip.WAV", "/test/clip.WAV", "/test");
+                assert_eq!(
+                    settings_cx.opened_path(),
+                    Some(PathBuf::from(path!("/test/clip.WAV")))
+                );
+
+                test_local!(
+                    "/outside.wav",
+                    "/outside.wav",
+                    "/test",
+                    BackgroundPathResolution
+                );
+                assert_eq!(
+                    settings_cx.opened_path(),
+                    Some(PathBuf::from(path!("/outside.wav")))
+                );
+            }
+        )
     }
 
     #[gpui::test]

@@ -36,6 +36,7 @@ pub struct TerminalSettings {
     pub copy_on_select: bool,
     pub keep_selection_on_copy: bool,
     pub open_links_in_mouse_mode: bool,
+    pub open_with_system: Vec<String>,
     pub button: bool,
     pub dock: TerminalDockPosition,
     pub starts_open: bool,
@@ -108,6 +109,9 @@ impl settings::Settings for TerminalSettings {
             copy_on_select: user_content.copy_on_select.unwrap(),
             keep_selection_on_copy: user_content.keep_selection_on_copy.unwrap(),
             open_links_in_mouse_mode: user_content.open_links_in_mouse_mode.unwrap(),
+            open_with_system: user_content
+                .open_with_system
+                .expect("terminal.open_with_system must have a default"),
             button: user_content.button.unwrap(),
             dock: user_content.dock.unwrap(),
             starts_open: user_content.starts_open.unwrap(),

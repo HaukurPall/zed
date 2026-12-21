@@ -5572,6 +5572,7 @@ List of `integer` column numbers
     "copy_on_select": false,
     "keep_selection_on_copy": true,
     "open_links_in_mouse_mode": true,
+    "open_with_system": [],
     "dock": "bottom",
     "starts_open": false,
     "default_width": 640,
@@ -5816,6 +5817,20 @@ These settings belong inside the `terminal` object.
 {
   "terminal": {
     "open_links_in_mouse_mode": false
+  }
+}
+```
+
+### Terminal: Open With System
+
+Set `terminal.open_with_system` in your user settings to open local files from terminal links in their default desktop app. The default is `[]`. List extensions without a leading dot. Matching ignores ASCII case.
+
+For example, this opens PDF documents and WAV recordings in their default apps. Links with a line or column and paths in remote projects still open in Zed.
+
+```json [settings]
+{
+  "terminal": {
+    "open_with_system": ["pdf", "wav"]
   }
 }
 ```

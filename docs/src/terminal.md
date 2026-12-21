@@ -310,6 +310,8 @@ By default, `Cmd+Click`/`Ctrl+Click` opens links even when the running applicati
 }
 ```
 
+To open certain file types in their default desktop app, list their extensions in [`terminal.open_with_system`](./reference/all-settings.md#terminal-open-with-system) in your user settings.
+
 ## Panel Configuration
 
 ### Dock Position
