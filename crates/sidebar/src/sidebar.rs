@@ -1834,8 +1834,13 @@ impl Sidebar {
                 .flat_map(|ws| all_thread_infos_for_workspace(ws, cx));
 
             let mut threads: Vec<Arc<ThreadEntry>> = Vec::new();
-            let mut has_running_threads = false;
-            let mut waiting_thread_count: usize = 0;
+            let mut has_running_threads = terminals
+                .iter()
+                .any(|terminal| terminal.displayed_status() == AgentThreadStatus::Running);
+            let mut waiting_thread_count = terminals
+                .iter()
+                .filter(|terminal| terminal.status.waiting_indicator().is_some())
+                .count();
             let group_host = group_key.host();
 
             if should_load_threads {
@@ -1990,7 +1995,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.waiting_indicator().is_some() {
                         waiting_thread_count += 1;
                     }
                     live_info_by_session.insert(info.session_id.clone(), info);
@@ -2041,7 +2046,7 @@ impl Sidebar {
                     if info.status == AgentThreadStatus::Running {
                         has_running_threads = true;
                     }
-                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                    if info.status.waiting_indicator().is_some() {
                         waiting_thread_count += 1;
                     }
                     // Resolve the thread_id for this session so we can
@@ -2664,11 +2669,9 @@ impl Sidebar {
                         })
                         .when(waiting_thread_count > 0, |this| {
                             let tooltip_text = if waiting_thread_count == 1 {
-                                "1 thread is waiting for confirmation".to_string()
+                                "1 thread needs your attention".to_string()
                             } else {
-                                format!(
-                                    "{waiting_thread_count} threads are waiting for confirmation",
-                                )
+                                format!("{waiting_thread_count} threads need your attention",)
                             };
                             this.child(
                                 div()
@@ -6056,13 +6059,11 @@ impl Sidebar {
         };
         match self.contents.entries.get(ix) {
             Some(ListEntry::Thread(thread)) => {
-                match thread.status {
-                    AgentThreadStatus::Running
-                    | AgentThreadStatus::WaitingForConfirmation
-                    | AgentThreadStatus::Unconfirmed => {
-                        return;
-                    }
-                    AgentThreadStatus::Completed | AgentThreadStatus::Error => {}
+                if !matches!(
+                    thread.status,
+                    AgentThreadStatus::Completed | AgentThreadStatus::Error
+                ) {
+                    return;
                 }
                 if thread.draft.is_some() {
                     let workspace = thread.workspace.clone();
@@ -6237,6 +6238,7 @@ impl Sidebar {
                     let timestamp: SharedString =
                         format_history_entry_timestamp(terminal.metadata.created_at).into();
                     Some(ThreadSwitcherEntry::Terminal(ThreadSwitcherTerminalEntry {
+                        status: terminal.displayed_status(),
                         metadata: terminal.metadata.clone(),
                         workspace: terminal.workspace.clone(),
                         project_name: current_header_label.clone(),
@@ -6294,6 +6296,10 @@ impl Sidebar {
                 workspace,
             } => {
                 if let ThreadEntryWorkspace::Open(workspace) = workspace {
+                    // Loading the panel can restore its last terminal.
+                    if workspace.read(cx).panel::<AgentPanel>(cx).is_none() {
+                        return;
+                    }
                     if let Some(multi_workspace) = self.multi_workspace.upgrade() {
                         multi_workspace.update(cx, |multi_workspace, cx| {
                             multi_workspace.activate(workspace.clone(), None, window, cx);
@@ -6313,6 +6319,14 @@ impl Sidebar {
                 workspace,
             } => {
                 if let ThreadEntryWorkspace::Open(workspace) = workspace {
+                    // Only confirmation may start a shell or restore an agent session.
+                    if !workspace
+                        .read(cx)
+                        .panel::<AgentPanel>(cx)
+                        .is_some_and(|panel| panel.read(cx).has_terminal(metadata.terminal_id))
+                    {
+                        return;
+                    }
                     if let Some(multi_workspace) = self.multi_workspace.upgrade() {
                         multi_workspace.update(cx, |multi_workspace, cx| {
                             multi_workspace.activate(workspace.clone(), None, window, cx);
@@ -6571,11 +6585,9 @@ impl Sidebar {
         let is_selected = is_active;
         let is_draft = thread.draft.is_some();
         let is_empty_draft = thread.draft == Some(DraftKind::Empty);
-        let can_request_stop = matches!(
+        let can_request_stop = !matches!(
             thread.status,
-            AgentThreadStatus::Running
-                | AgentThreadStatus::WaitingForConfirmation
-                | AgentThreadStatus::Unconfirmed
+            AgentThreadStatus::Completed | AgentThreadStatus::Error
         );
         let is_renaming =
             self.rename_target == Some(RenameTarget::Thread(thread.metadata.thread_id));

@@ -18,8 +18,8 @@ pub const SUPPORTS_PROGRAM_STATUS: bool = cfg!(feature = "ghostty");
 
 use program_status::ProgramStatusRecords;
 pub use program_status::{
-    FailedCommand, ProgramState, ProgramStatusReport, ProgressState, TerminalProgress,
-    TerminalStatus,
+    FailedCommand, ProgramState, ProgramStatusKind, ProgramStatusReport, ProgressState,
+    TerminalProgress, TerminalStatus,
 };
 
 #[cfg(not(windows))]
@@ -1653,6 +1653,12 @@ impl TerminalBuilder {
                                         PtyEvent::Event(TerminalBackendEvent::Wakeup, generation) => {
                                             wakeup = Some(generation);
                                         }
+                                        // Breadcrumb observers read the current title. A second
+                                        // title in this update would hide the first one.
+                                        event @ PtyEvent::Event(TerminalBackendEvent::Title(_), _) => {
+                                            events.push(event);
+                                            break;
+                                        }
                                         event => events.push(event),
                                     }
 
@@ -1942,7 +1948,16 @@ impl Terminal {
                 if let Some(record) = needs_user {
                     cx.emit(Event::Notification {
                         title: record.label().to_owned(),
-                        body: record.message,
+                        body: if record.message.is_empty() {
+                            match record.kind {
+                                Some(ProgramStatusKind::Permission) => "Needs approval".into(),
+                                Some(ProgramStatusKind::Question) => "Needs an answer".into(),
+                                Some(ProgramStatusKind::Auth) => "Needs authentication".into(),
+                                None => String::new(),
+                            }
+                        } else {
+                            record.message
+                        },
                     });
                 }
             }
@@ -5501,6 +5516,27 @@ mod tests {
         })
     }
 
+    #[gpui::test]
+    async fn test_each_terminal_title_reaches_breadcrumb_observers(cx: &mut TestAppContext) {
+        let terminal = display_only_terminal(cx);
+        let titles = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = cx.update(|cx| {
+            let titles = titles.clone();
+            cx.subscribe(&terminal, move |terminal, event: &Event, cx| {
+                if matches!(event, Event::BreadcrumbsChanged) {
+                    titles
+                        .borrow_mut()
+                        .push(terminal.read(cx).breadcrumb_text.clone());
+                }
+            })
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_output(b"\x1b]0;app\x07\x1b]0;session\x07\x1b]0;project\x07", cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(titles.borrow().as_slice(), ["app", "session", "project"]);
+    }
+
     fn written_content(chunks: &[&[u8]], cx: &mut TestAppContext) -> Content {
         let terminal = display_only_terminal(cx);
         for chunk in chunks {
@@ -6996,6 +7032,7 @@ mod tests {
         let terminal = display_only_terminal(cx);
         terminal.update(cx, |terminal, cx| {
             let report = |state| ProgramStatusReport {
+                kind: None,
                 id: String::new(),
                 state,
                 progress: None,
@@ -7423,6 +7460,7 @@ mod tests {
                     TerminalBackendEvent::ProgramStatus(ProgramStatusReport {
                         id: String::new(),
                         state: ProgramState::Working,
+                        kind: None,
                         progress: None,
                         app: "sleep".to_owned(),
                         title: String::new(),

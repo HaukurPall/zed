@@ -28,12 +28,21 @@ pub enum ProgramState {
     Blocked,
 }
 
+/// What a blocked program needs, when supplied by OSC 7501.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramStatusKind {
+    Permission,
+    Question,
+    Auth,
+}
+
 /// One OSC 7501 report. Text fields are empty when the program left them out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramStatusReport {
     /// Empty for the program itself; `/` separates a record from its parent.
     pub id: String,
     pub state: ProgramState,
+    pub kind: Option<ProgramStatusKind>,
     pub progress: Option<u8>,
     pub app: String,
     pub title: String,
@@ -86,7 +95,7 @@ impl ProgramStatusRecords {
             .records
             .iter()
             .position(|(record, _)| record.id == report.id)
-            .map(|index| self.records.swap_remove(index).0.state);
+            .map(|index| self.records.swap_remove(index).0);
         if self.records.len() == MAX_RECORDS
             && let Some(oldest) = self
                 .records
@@ -100,7 +109,8 @@ impl ProgramStatusRecords {
         let needs_user = matches!(
             report.state,
             ProgramState::Blocked | ProgramState::Done | ProgramState::Error
-        ) && previous != Some(report.state);
+        ) && previous
+            .is_none_or(|previous| previous.state != report.state || previous.kind != report.kind);
         self.updates += 1;
         self.records.push((report.clone(), self.updates));
         needs_user.then(|| self.with_inherited_app(report))
@@ -192,10 +202,26 @@ mod tests {
         ProgramStatusReport {
             id: id.to_owned(),
             state,
+            kind: None,
             progress: None,
             app: app.to_owned(),
             title: String::new(),
             message: String::new(),
+        }
+    }
+
+    #[test]
+    fn changed_blocking_reason_needs_attention_once() {
+        let mut records = ProgramStatusRecords::default();
+        let mut request = report("", ProgramState::Blocked, "codex");
+        for kind in [
+            ProgramStatusKind::Question,
+            ProgramStatusKind::Permission,
+            ProgramStatusKind::Auth,
+        ] {
+            request.kind = Some(kind);
+            assert_eq!(records.apply(request.clone()), Some(request.clone()));
+            assert_eq!(records.apply(request.clone()), None);
         }
     }
 

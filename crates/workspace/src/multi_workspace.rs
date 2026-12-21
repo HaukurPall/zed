@@ -442,6 +442,10 @@ impl MultiWorkspace {
         self.sidebar.as_deref()
     }
 
+    pub fn has_sidebar_overlay(&self) -> bool {
+        self.sidebar_overlay.is_some()
+    }
+
     pub fn set_sidebar_overlay(&mut self, overlay: Option<AnyView>, cx: &mut Context<Self>) {
         self.sidebar_overlay = overlay;
         cx.notify();

@@ -90,7 +90,7 @@ use search::{BufferSearchBar, buffer_search::Deploy as DeployBufferSearch};
 use terminal::Event as TerminalEvent;
 #[cfg(any(test, feature = "test-support"))]
 use terminal::terminal_settings::TerminalSettings;
-use terminal::{ProgramState, ProgressState, TerminalStatus};
+use terminal::{ProgramState, ProgramStatusKind, ProgressState, TerminalStatus};
 use terminal_view::TerminalView;
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
@@ -1117,7 +1117,12 @@ fn terminal_thread_status(status: Option<TerminalStatus>) -> AgentThreadStatus {
     match status {
         Some(TerminalStatus::Program(record)) => match record.state {
             ProgramState::Working => AgentThreadStatus::Running,
-            ProgramState::Blocked => AgentThreadStatus::WaitingForConfirmation,
+            ProgramState::Blocked => match record.kind {
+                Some(ProgramStatusKind::Question) => AgentThreadStatus::WaitingForAnswer,
+                Some(ProgramStatusKind::Permission) => AgentThreadStatus::WaitingForApproval,
+                Some(ProgramStatusKind::Auth) => AgentThreadStatus::WaitingForAuthentication,
+                None => AgentThreadStatus::WaitingForConfirmation,
+            },
             ProgramState::Error => AgentThreadStatus::Error,
             ProgramState::Done | ProgramState::Idle => AgentThreadStatus::Completed,
         },
@@ -1307,6 +1312,8 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    // More than one restore can be in flight. Only the last selection takes focus.
+    spawning_terminals: HashMap<TerminalId, bool>,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1739,6 +1746,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            spawning_terminals: HashMap::default(),
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
@@ -2450,6 +2458,9 @@ impl AgentPanel {
         // `ensure_thread_initialized` from treating a still-uninitialized panel
         // as empty and spawning a second, "initial" terminal on activation.
         self.pending_terminal_spawn = Some(terminal_id);
+        if self.spawning_terminals.insert(terminal_id, focus).is_some() {
+            return;
+        }
         let terminal_working_directory = working_directory.clone();
         let init_command = Self::terminal_init_command(run_init_command, cx);
         let agent_launch = terminal_agent::launch(
@@ -2472,6 +2483,7 @@ impl AgentPanel {
                         .update(cx, |workspace, cx| workspace.show_error(error, cx))
                         .log_err();
                     this.update(cx, |this, cx| {
+                        this.spawning_terminals.remove(&terminal_id);
                         if this.pending_terminal_spawn == Some(terminal_id) {
                             this.pending_terminal_spawn = None;
                             cx.notify();
@@ -2486,6 +2498,10 @@ impl AgentPanel {
                 None => None,
             };
             this.update_in(cx, |this, window, cx| {
+                let Some(focus) = this.spawning_terminals.remove(&terminal_id) else {
+                    return;
+                };
+                let select = select && this.pending_terminal_spawn == Some(terminal_id);
                 let terminal_for_init_command = terminal.clone();
                 let terminal_view = cx.new(|cx| {
                     let mut view =
@@ -2669,8 +2685,14 @@ impl AgentPanel {
                     if matches!(event, TerminalEvent::BreadcrumbsChanged) {
                         let terminal = terminal.read(cx);
                         let title = terminal.breadcrumb_text.clone();
+                        let is_pty = terminal.is_pty();
                         let home = terminal.launch_env("CODEX_HOME").map(PathBuf::from);
                         terminal_agent::record_codex_title(terminal_id, &title, home, cx);
+                        if is_pty && terminal_agent::codex_title(&title).is_some()
+                            && let Some(task) = terminal_agent::resolve_codex_session(terminal_id, false, cx)
+                        {
+                            task.detach_and_log_err(cx);
+                        }
                     }
                     this.refresh_terminal_metadata(terminal_id, cx);
                     this.report_terminal_program(terminal_id, source, cx);
@@ -2690,7 +2712,15 @@ impl AgentPanel {
                 TerminalEvent::CloseTerminal => {
                     this.request_close_terminal_from_terminal_event(terminal_id, cx);
                 }
-                TerminalEvent::StatusChanged => cx.emit(AgentPanelEvent::EntryChanged),
+                TerminalEvent::StatusChanged => {
+                    if terminal.read(cx).is_pty()
+                        && matches!(terminal.read(cx).status(), Some(TerminalStatus::Program(report)) if report.app == "codex")
+                        && let Some(task) = terminal_agent::resolve_codex_session(terminal_id, true, cx)
+                    {
+                        task.detach_and_log_err(cx);
+                    }
+                    cx.emit(AgentPanelEvent::EntryChanged);
+                }
                 TerminalEvent::BlinkChanged(_)
                 | TerminalEvent::OutputReplaced
                 | TerminalEvent::SelectionsChanged
@@ -2744,9 +2774,10 @@ impl AgentPanel {
         let Some(terminal) = self.terminals.get_mut(&terminal_id) else {
             return;
         };
-        let had_notification = terminal.has_notification;
-        terminal.has_notification = false;
+        // Unfocused activations include Ctrl+Tab previews.
+        let had_notification = focus && terminal.has_notification;
         if had_notification {
+            terminal.has_notification = false;
             self.dismiss_terminal_notifications(terminal_id, cx);
         }
         self.set_base_view(BaseView::Terminal { terminal_id }, focus, window, cx);
@@ -2782,7 +2813,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let was_active = self.active_terminal_id() == Some(terminal_id);
-
+        self.spawning_terminals.remove(&terminal_id);
         if self.pending_terminal_spawn == Some(terminal_id) {
             self.pending_terminal_spawn = None;
         }
@@ -3124,6 +3155,20 @@ impl AgentPanel {
                 cx,
             );
             self.show_terminal_notification(terminal_id, caption, window, cx);
+        } else if caption.is_some()
+            && let Some(terminal) = self.terminals.get(&terminal_id)
+            && terminal.notification_tag.is_some()
+            && matches!(terminal.view.read(cx).terminal().read(cx).status(),
+                Some(TerminalStatus::Program(record)) if record.kind.is_some())
+        {
+            // Replace a pending question with the new prompt under the same tag.
+            self.post_terminal_system_notification(
+                terminal_id,
+                &terminal.title(cx),
+                caption,
+                window,
+                cx,
+            );
         }
     }
 
@@ -3166,53 +3211,57 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let panel = cx.weak_entity();
         let handle = window.window_handle().downcast::<MultiWorkspace>();
-        let project_name = workspace.upgrade().and_then(|workspace| {
-            workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .visible_worktrees(cx)
-                .next()
-                .map(|worktree| worktree.read(cx).root_name_str().to_string())
-        });
+        let directory = self
+            .terminals
+            .get(&terminal_id)
+            .and_then(|terminal| terminal.working_directory.as_deref());
+        let project = self.project.read(cx);
+        let project_name = project
+            .visible_worktrees(cx)
+            .find(|worktree| {
+                directory.is_some_and(|dir| worktree.read(cx).root_dir().as_deref() == Some(dir))
+            })
+            .or_else(|| project.visible_worktrees(cx).next())
+            .map(|worktree| worktree.read(cx).root_name_str().to_string());
         let body = match (caption, project_name) {
             (Some(caption), Some(project_name)) => format!("{caption} · {project_name}").into(),
             (Some(caption), None) => caption,
             (None, project_name) => project_name.unwrap_or_default().into(),
         };
-        super::system_notifications::show(
-            cx,
-            tag.clone(),
-            title.clone(),
-            body,
-            move |cx| {
-                if let Some(panel) = panel.upgrade() {
-                    panel.update(cx, |panel, cx| {
-                        panel.dismiss_terminal_notifications(terminal_id, cx)
+        super::system_notifications::show(cx, tag.clone(), title.clone(), body, move |cx| {
+            if let Some(panel) = panel.upgrade() {
+                panel.update(cx, |panel, cx| {
+                    panel.dismiss_terminal_notifications(terminal_id, cx)
+                });
+            }
+            let Some(handle) = handle else { return };
+            cx.activate(true);
+            handle
+                .update(cx, |multi_workspace, window, cx| {
+                    window.activate_window();
+                    let Some(workspace) = workspace.upgrade() else {
+                        return;
+                    };
+                    multi_workspace.activate(workspace.clone(), None, window, cx);
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.reveal_panel::<AgentPanel>(window, cx);
+                        if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                            panel.update(cx, |panel, cx| {
+                                panel.activate_terminal(terminal_id, true, window, cx)
+                            });
+                        }
+                        workspace.focus_panel::<AgentPanel>(window, cx);
                     });
-                }
-                let Some(handle) = handle else { return };
-                cx.activate(true);
-                handle
-                    .update(cx, |multi_workspace, window, cx| {
-                        window.activate_window();
-                        let Some(workspace) = workspace.upgrade() else {
-                            return;
-                        };
-                        multi_workspace.activate(workspace.clone(), None, window, cx);
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.reveal_panel::<AgentPanel>(window, cx);
-                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                                panel.update(cx, |panel, cx| {
-                                    panel.activate_terminal(terminal_id, true, window, cx)
-                                });
-                            }
-                            workspace.focus_panel::<AgentPanel>(window, cx);
-                        });
-                    })
-                    .log_err();
-            },
-        );
+                })
+                .log_err();
+        });
+        if self
+            .terminals
+            .get(&terminal_id)
+            .is_some_and(|terminal| terminal.notification_tag.is_some())
+        {
+            return;
+        }
         let this_panel = cx.entity();
         let window_activation_subscription =
             cx.observe_window_activation(window, move |this, window, cx| {
@@ -3300,7 +3349,7 @@ impl AgentPanel {
         };
         if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
             let multi_workspace = multi_workspace.read(cx);
-            if multi_workspace.workspace() != &workspace {
+            if multi_workspace.has_sidebar_overlay() || multi_workspace.workspace() != &workspace {
                 return false;
             }
         }
@@ -3322,19 +3371,8 @@ impl AgentPanel {
             if multi_workspace.sidebar_open() && multi_workspace.is_threads_list_view_active(cx) {
                 return true;
             }
-
-            let Some(workspace) = self.workspace.upgrade() else {
-                return false;
-            };
-
-            return multi_workspace.workspace() == &workspace
-                && self.terminal_surface_visible(terminal_id)
-                && AgentPanel::is_visible(&workspace, cx);
         }
-
-        self.workspace.upgrade().is_some_and(|workspace| {
-            self.terminal_surface_visible(terminal_id) && AgentPanel::is_visible(&workspace, cx)
-        })
+        self.active_terminal_visible(terminal_id, window, cx)
     }
 
     fn dismiss_terminal_notification_if_visible(
@@ -3409,7 +3447,7 @@ impl AgentPanel {
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.entity_id() == draft.entity_id() {
                 if focus {
-                    self.activation_focus_handle(cx).focus(window, cx);
+                    self.focus_base_view(window, cx);
                 }
                 return;
             }
@@ -4761,9 +4799,20 @@ impl AgentPanel {
         self.refresh_base_view_subscriptions(window, cx);
 
         if focus {
-            self.activation_focus_handle(cx).focus(window, cx);
+            self.focus_base_view(window, cx);
         }
         cx.emit(AgentPanelEvent::ActiveViewChanged);
+    }
+
+    fn focus_base_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A preview can already be active when the user confirms it.
+        if self
+            .pending_terminal_spawn
+            .is_some_and(|id| self.spawning_terminals.contains_key(&id))
+        {
+            self.pending_terminal_spawn = None;
+        }
+        self.activation_focus_handle(cx).focus(window, cx);
     }
 
     fn refresh_base_view_subscriptions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4916,6 +4965,9 @@ impl AgentPanel {
         // Check if the active view already holds this thread.
         if let BaseView::AgentThread { conversation_view } = &self.base_view {
             if conversation_view.read(cx).thread_id == thread_id {
+                if focus {
+                    self.focus_base_view(window, cx);
+                }
                 cx.emit(AgentPanelEvent::ActiveViewChanged);
                 return;
             }
@@ -8373,6 +8425,81 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_restores_share_pending_shell_and_respect_latest_selection(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let metadata = |terminal_id| TerminalThreadMetadata {
+            terminal_id,
+            title: "Saved".into(),
+            custom_title: None,
+            created_at: Utc::now(),
+            worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from(
+                "/project",
+            )])),
+            remote_connection: None,
+            working_directory: None,
+        };
+        let first = TerminalId::new();
+        let second = TerminalId::new();
+        let (release_first, first_gate) = futures::channel::oneshot::channel();
+        let (release_second, second_gate) = futures::channel::oneshot::channel();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            for (id, gate, focus) in [
+                (first, Some(first_gate), false),
+                (second, Some(second_gate), true),
+                (first, None, true),
+            ] {
+                panel.test_terminal_spawn_gate = gate;
+                panel.restore_terminal(
+                    metadata(id),
+                    focus,
+                    AgentThreadSource::Sidebar,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            assert_eq!(panel.spawning_terminals.len(), 2);
+            assert_eq!(panel.spawning_terminals.get(&first), Some(&true));
+        });
+        release_first.send(()).unwrap();
+        cx.run_until_parked();
+        release_second.send(()).unwrap();
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(panel.terminals.len(), 2);
+            assert_eq!(panel.active_terminal_id(), Some(first));
+            assert!(panel.spawning_terminals.is_empty());
+        });
+
+        let (release_dormant, dormant_gate) = futures::channel::oneshot::channel();
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.test_terminal_spawn_gate = Some(dormant_gate);
+            panel.restore_terminal(
+                metadata(TerminalId::new()),
+                true,
+                AgentThreadSource::Sidebar,
+                None,
+                window,
+                cx,
+            );
+            panel.activate_draft(false, AgentThreadSource::Sidebar, window, cx);
+            panel.activate_draft(true, AgentThreadSource::Sidebar, window, cx);
+        });
+        release_dormant.send(()).unwrap();
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.active_conversation_view().is_some());
+            assert_eq!(
+                panel.active_conversation_view(),
+                panel.draft_thread.as_ref()
+            );
+            assert_eq!(panel.terminals.len(), 3);
+        });
+    }
+
+    #[gpui::test]
     async fn test_restored_terminal_runs_init_command_once(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
@@ -8735,6 +8862,29 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_codex_single_folder_subdirectory_does_not_grant_parent(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let launch = panel.update(&mut cx, |panel, cx| {
+            let id = TerminalId::new();
+            terminal_agent::register(id, TerminalAgent::Codex, None, cx);
+            terminal_agent::launch(
+                id,
+                Some(Path::new("/project/src")),
+                panel.project.read(cx),
+                cx,
+            )
+            .unwrap()
+        });
+        let command = launch
+            .await
+            .unwrap()
+            .command(util::shell::ShellKind::Fish)
+            .unwrap();
+        assert!(command.contains("codex --remote unix://"));
+        assert!(!command.contains("--add-dir"));
+    }
+
+    #[gpui::test]
     async fn test_codex_thread_uses_selected_folder_and_tracks_title(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
         add_project_folder(&panel, "/other", &mut cx).await;
@@ -8770,9 +8920,9 @@ mod tests {
         let [command] = commands.as_slice() else {
             panic!("expected a single command")
         };
-        assert!(command.contains("codex --remote unix:// -c "), "{command}");
-        assert!(!command.contains("--add-dir"), "{command}");
-        assert!(!command.contains("/project"));
+        assert!(command.contains("codex --add-dir /project"), "{command}");
+        assert!(!command.contains("--remote"), "{command}");
+        assert!(!command.contains(" -c "), "{command}");
         assert!(!command.contains("/other"));
         let terminal = panel.read_with(&cx, |panel, cx| {
             panel
@@ -12305,6 +12455,60 @@ mod tests {
                 .expect("terminal should remain in the panel");
             assert_eq!(terminal.status, AgentThreadStatus::Completed);
         });
+    }
+
+    #[gpui::test]
+    async fn test_question_then_approval_updates_terminal_notification(cx: &mut TestAppContext) {
+        if !terminal::SUPPORTS_PROGRAM_STATUS {
+            return;
+        }
+        let (panel, mut cx) = setup_panel(cx).await;
+        let id = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.insert_test_terminal("CLI", true, window, cx)
+            })
+            .unwrap();
+        let terminal = panel.read_with(&cx, |panel, cx| {
+            panel
+                .terminals
+                .get(&id)
+                .unwrap()
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        for (kind, label, status) in [
+            (
+                "question",
+                "Needs an answer",
+                AgentThreadStatus::WaitingForAnswer,
+            ),
+            (
+                "permission",
+                "Needs approval",
+                AgentThreadStatus::WaitingForApproval,
+            ),
+            (
+                "auth",
+                "Needs authentication",
+                AgentThreadStatus::WaitingForAuthentication,
+            ),
+        ] {
+            terminal.update(&mut cx, |terminal, cx| {
+                terminal.write_output(
+                    format!("\x1b]7501;state=blocked:kind={kind}:app=codex\x1b\\").as_bytes(),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, cx| {
+                assert_eq!(panel.terminals(cx).first().unwrap().status, status);
+            });
+            let notifications = cx.delivered_system_notifications();
+            assert_eq!(notifications.len(), 1);
+            assert!(notifications.first().unwrap().body.contains(label));
+        }
     }
 
     #[gpui::test]

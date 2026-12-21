@@ -68,10 +68,11 @@ use vte::ansi::{Color, NamedColor, Rgb};
 
 use crate::{
     Cell, Content, Cursor, CursorShape, Hyperlink, HyperlinkData, IndexedCell, Modes, Point,
-    ProgramState, ProgramStatusReport, ProgressState, PtyEvent, Range, RenderableCells, Scroll,
-    Search, Selection, SelectionAnchor, SelectionRange, SelectionSide, SelectionType,
-    TerminalBackendEvent, TerminalBounds, TerminalImage, TerminalImageLayer, TerminalProgress,
-    ViMotion, WorkingDirectoryReport, adjusted_last_hovered_word, get_color_at_index,
+    ProgramState, ProgramStatusKind, ProgramStatusReport, ProgressState, PtyEvent, Range,
+    RenderableCells, Scroll, Search, Selection, SelectionAnchor, SelectionRange, SelectionSide,
+    SelectionType, TerminalBackendEvent, TerminalBounds, TerminalImage, TerminalImageLayer,
+    TerminalProgress, ViMotion, WorkingDirectoryReport, adjusted_last_hovered_word,
+    get_color_at_index,
     mappings::{colors::to_vte_rgb, keys::to_esc_str},
     pty_info::ProcessIdGetter,
     terminal_settings::{AlternateScroll, CursorShape as SettingsCursorShape},
@@ -723,6 +724,14 @@ impl effect::OnProgramStatus for EffectHandler {
             .send(TerminalBackendEvent::ProgramStatus(ProgramStatusReport {
                 id,
                 state,
+                kind: match report.kind() {
+                    Ok(effect::ProgramStatusKind::Permission) => {
+                        Some(ProgramStatusKind::Permission)
+                    }
+                    Ok(effect::ProgramStatusKind::Question) => Some(ProgramStatusKind::Question),
+                    Ok(effect::ProgramStatusKind::Auth) => Some(ProgramStatusKind::Auth),
+                    _ => None,
+                },
                 progress: report.progress(),
                 app: display_text(report.app()),
                 title: display_text(report.title()),
@@ -4165,7 +4174,7 @@ mod tests {
                 "DesktopNotification(Build, done ok)",
                 "Progress(Some(TerminalProgress { state: Normal, percent: Some(42) }))",
                 "Progress(None)",
-                "ProgramStatus(ProgramStatusReport { id: \"us/db\", state: Blocked, \
+                "ProgramStatus(ProgramStatusReport { id: \"us/db\", state: Blocked, kind: Some(Permission), \
                  progress: None, app: \"terraform\", title: \"\", message: \"Apply?\" })",
                 "ProgramStatusClear(\"\")",
                 "PromptStart",

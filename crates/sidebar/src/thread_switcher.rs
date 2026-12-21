@@ -33,6 +33,7 @@ pub(crate) struct ThreadSwitcherThreadEntry {
 
 #[derive(Clone)]
 pub(crate) struct ThreadSwitcherTerminalEntry {
+    pub status: AgentThreadStatus,
     pub metadata: TerminalThreadMetadata,
     pub(super) workspace: ThreadEntryWorkspace,
     pub project_name: Option<SharedString>,
@@ -114,7 +115,7 @@ impl ThreadSwitcherEntry {
     fn status(&self) -> AgentThreadStatus {
         match self {
             Self::Thread(entry) => entry.status,
-            Self::Terminal(_) => AgentThreadStatus::default(),
+            Self::Terminal(entry) => entry.status,
         }
     }
 

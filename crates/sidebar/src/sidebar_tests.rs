@@ -4788,6 +4788,16 @@ async fn test_terminal_notification_outranks_running_status(cx: &mut TestAppCont
             AgentThreadStatus::WaitingForConfirmation,
             AgentThreadStatus::WaitingForConfirmation,
         ),
+        (
+            true,
+            AgentThreadStatus::WaitingForAnswer,
+            AgentThreadStatus::WaitingForAnswer,
+        ),
+        (
+            false,
+            AgentThreadStatus::WaitingForApproval,
+            AgentThreadStatus::WaitingForApproval,
+        ),
         (true, AgentThreadStatus::Error, AgentThreadStatus::Error),
         (
             true,
@@ -4802,6 +4812,13 @@ async fn test_terminal_notification_outranks_running_status(cx: &mut TestAppCont
             displayed_status,
             "{status:?}, notified: {has_notification}"
         );
+        sidebar.update(cx, |sidebar, cx| {
+            let row = sidebar.contents.entries.iter_mut().find(|entry| matches!(entry, ListEntry::Terminal(_))).unwrap();
+            *row = ListEntry::Terminal(terminal.clone());
+            assert!(sidebar.mru_entries_for_switcher(cx).iter().any(|entry| {
+                matches!(entry, ThreadSwitcherEntry::Terminal(item) if item.status == displayed_status)
+            }));
+        });
     }
 }
 
@@ -4824,7 +4841,35 @@ async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestApp
         .expect("server test terminal should be inserted");
     cx.run_until_parked();
 
+    panel.update(cx, |panel, cx| {
+        panel.emit_test_terminal_bell(build_terminal_id, cx)
+    });
+    cx.run_until_parked();
     focus_sidebar(&sidebar, cx);
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_terminal_id(), Some(build_terminal_id));
+        assert!(
+            panel
+                .terminals(cx)
+                .iter()
+                .any(|terminal| terminal.id == build_terminal_id && terminal.has_notification)
+        );
+    });
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, cx| {
+        assert_eq!(panel.active_terminal_id(), Some(server_terminal_id));
+        assert!(
+            panel
+                .terminals(cx)
+                .iter()
+                .any(|terminal| terminal.id == build_terminal_id && terminal.has_notification)
+        );
+    });
     sidebar.update_in(cx, |sidebar, window, cx| {
         sidebar.on_toggle_thread_switcher(&ToggleThreadSwitcher::default(), window, cx);
     });
@@ -4867,8 +4912,14 @@ async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestApp
     });
     cx.run_until_parked();
 
-    panel.read_with(cx, |panel, _cx| {
+    panel.read_with(cx, |panel, cx| {
         assert_eq!(panel.active_terminal_id(), Some(selected_terminal_id));
+        assert!(
+            !panel
+                .terminals(cx)
+                .iter()
+                .any(|terminal| terminal.has_notification)
+        );
     });
     sidebar.read_with(cx, |sidebar, _cx| {
         assert!(
@@ -4876,6 +4927,46 @@ async fn test_thread_switcher_can_activate_agent_panel_terminal(cx: &mut TestApp
             "expected selected terminal to become active, got {:?}",
             sidebar.active_entry,
         );
+    });
+}
+
+#[gpui::test]
+async fn test_thread_switcher_preview_skips_unloaded_terminal(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let active = panel
+        .update_in(cx, |panel, window, cx| {
+            panel.insert_test_terminal("Active", true, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let dormant = TerminalId::new();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.preview_switcher_selection(
+            &ThreadSwitcherSelection::Terminal {
+                metadata: TerminalThreadMetadata {
+                    terminal_id: dormant,
+                    title: "Dormant".into(),
+                    custom_title: None,
+                    created_at: Utc::now(),
+                    worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[PathBuf::from("/project")])),
+                    remote_connection: None,
+                    working_directory: None,
+                },
+                workspace: ThreadEntryWorkspace::Open(workspace),
+            },
+            window,
+            cx,
+        );
+        assert!(matches!(sidebar.active_entry, Some(ActiveEntry::Terminal { terminal_id, .. }) if terminal_id == active));
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.active_terminal_id(), Some(active));
+        assert!(!panel.has_terminal(dormant));
     });
 }
 

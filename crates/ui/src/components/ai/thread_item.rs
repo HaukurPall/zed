@@ -14,7 +14,22 @@ pub enum AgentThreadStatus {
     Unconfirmed,
     Running,
     WaitingForConfirmation,
+    WaitingForApproval,
+    WaitingForAnswer,
+    WaitingForAuthentication,
     Error,
+}
+
+impl AgentThreadStatus {
+    pub fn waiting_indicator(self) -> Option<(IconName, &'static str)> {
+        match self {
+            Self::WaitingForConfirmation => Some((IconName::Warning, "Waiting for Confirmation")),
+            Self::WaitingForApproval => Some((IconName::Warning, "Needs approval")),
+            Self::WaitingForAnswer => Some((IconName::Chat, "Needs an answer")),
+            Self::WaitingForAuthentication => Some((IconName::Lock, "Needs authentication")),
+            Self::Completed | Self::Unconfirmed | Self::Running | Self::Error => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -304,18 +319,15 @@ impl RenderOnce for ThreadItem {
                 .into_any_element()
         };
 
+        let waiting = self.status.waiting_indicator();
         let status_icon = if self.status == AgentThreadStatus::Error {
             Some(
                 Icon::new(IconName::Close)
                     .size(IconSize::Small)
                     .color(Color::Error),
             )
-        } else if self.status == AgentThreadStatus::WaitingForConfirmation {
-            Some(
-                Icon::new(IconName::Warning)
-                    .size(IconSize::XSmall)
-                    .color(Color::Warning),
-            )
+        } else if let Some((icon, _)) = waiting {
+            Some(Icon::new(icon).size(IconSize::XSmall).color(Color::Warning))
         } else if self.status == AgentThreadStatus::Unconfirmed {
             Some(
                 Icon::new(IconName::Info)
@@ -400,10 +412,7 @@ impl RenderOnce for ThreadItem {
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
-        let show_tooltip = matches!(
-            self.status,
-            AgentThreadStatus::Error | AgentThreadStatus::WaitingForConfirmation
-        );
+        let show_tooltip = self.status == AgentThreadStatus::Error || waiting.is_some();
 
         let linked_worktrees: Vec<ThreadItemWorktreeInfo> = self
             .worktrees
@@ -608,27 +617,16 @@ impl RenderOnce for ThreadItem {
                 )
             })
             .when(show_tooltip, |this| {
-                let status = self.status;
-                this.tooltip(Tooltip::element(move |_, _| match status {
-                    AgentThreadStatus::Error => h_flex()
+                let (icon, label, color) = match waiting {
+                    Some((icon, label)) => (icon, label, Color::Warning),
+                    None => (IconName::Close, "Thread has an Error", Color::Error),
+                };
+                this.tooltip(Tooltip::element(move |_, _| {
+                    h_flex()
                         .gap_1()
-                        .child(
-                            Icon::new(IconName::Close)
-                                .size(IconSize::Small)
-                                .color(Color::Error),
-                        )
-                        .child(Label::new("Thread has an Error"))
-                        .into_any_element(),
-                    AgentThreadStatus::WaitingForConfirmation => h_flex()
-                        .gap_1()
-                        .child(
-                            Icon::new(IconName::Warning)
-                                .size(IconSize::Small)
-                                .color(Color::Warning),
-                        )
-                        .child(Label::new("Waiting for Confirmation"))
-                        .into_any_element(),
-                    _ => gpui::Empty.into_any_element(),
+                        .child(Icon::new(icon).size(IconSize::Small).color(color))
+                        .child(Label::new(label))
+                        .into_any_element()
                 }))
             })
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
