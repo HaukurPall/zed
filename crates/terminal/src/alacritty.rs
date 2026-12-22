@@ -335,8 +335,6 @@ pub(super) fn vi_goto_point(term: &mut Term, point: Point) {
     term.vi_goto_point(point.to_alacritty());
 }
 
-pub(super) const SUPPORTS_VI_MODE: bool = true;
-
 pub(super) fn toggle_vi_mode(term: &mut Term) {
     term.toggle_vi_mode();
 }
@@ -452,8 +450,6 @@ impl ViMotion {
 }
 
 impl Search {
-    pub const SUPPORTS_REGEX: bool = true;
-
     pub fn new(search: &str) -> Option<Self> {
         Some(Self {
             search: SearchData {

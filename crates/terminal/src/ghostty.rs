@@ -97,11 +97,17 @@ const WORD_BOUNDARY_CHARS: &[char] = &[
     ',', '│', '`', '|', ':', '"', '\'', ' ', '(', ')', '[', ']', '{', '}', '<', '>', '\t', '─',
 ];
 
+const BRACKET_PAIRS: [(char, char); 4] = [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')];
+
+/// The terminal stays locked while a bracket's partner is searched for.
+const MAX_BRACKET_SEARCH_LINES: i32 = 1000;
+
 pub(super) type HyperlinkHandle = Infallible;
 
 #[derive(Clone, Debug)]
-pub(super) struct SearchData {
-    needle: String,
+pub(super) enum SearchData {
+    Literal(String),
+    Regex(regex::Regex),
 }
 
 #[derive(Clone)]
@@ -191,6 +197,8 @@ struct Renderer {
     /// The scroll position and cursor that go with `row_cells`.
     display_offset: usize,
     cursor: Cursor,
+    /// The cursor's shape, also while the program hides it.
+    cursor_style: CursorShape,
     cursor_blinking: bool,
     /// When the running program began holding back its updates. Until it
     /// ends or times out, the rows copied at the last refresh keep being shown.
@@ -215,6 +223,7 @@ struct Frame {
     cells: Vec<IndexedCell>,
     display_offset: usize,
     cursor: Cursor,
+    cursor_style: CursorShape,
     cursor_char: char,
     cursor_blinking: bool,
     images: Vec<TerminalImage>,
@@ -231,7 +240,9 @@ pub(super) struct Term {
     color_scheme: Rc<StdCell<Option<ColorScheme>>>,
     selection: Option<TermSelection>,
     /// A cell of the command output the context menu offered to select.
-    command_output_anchor: Option<CommandOutputAnchor>,
+    command_output_anchor: Option<CellAnchor>,
+    /// Where vi mode's cursor is, while vi mode is on.
+    vi_cursor: Option<CellAnchor>,
     cursor_blinking: StdCell<bool>,
     events: EventSink,
     key_encoder: KeyEncoder<'static>,
@@ -247,7 +258,7 @@ struct TermSelection {
     screen: Screen,
 }
 
-struct CommandOutputAnchor {
+struct CellAnchor {
     /// Follows the cell as output scrolls it.
     cell: TrackedGridRef<'static>,
     /// The screen `cell` belongs to.
@@ -541,6 +552,7 @@ pub(super) fn new_term(
         color_scheme,
         selection: None,
         command_output_anchor: None,
+        vi_cursor: None,
         cursor_blinking: StdCell::new(false),
         events,
         key_encoder: KeyEncoder::new().expect("create key encoder"),
@@ -1219,6 +1231,22 @@ fn grid_ref_point(term: &Term, grid_ref: GridRef<'_>) -> Option<Point> {
         .map(|coordinate| zed_point(term, coordinate))
 }
 
+fn grid_ref_at(term: &Term, point: Point) -> GridRef<'_> {
+    term.terminal
+        .grid_ref(screen_point(term, point))
+        .expect("resolve grid point")
+}
+
+fn anchor_cell(term: &Term, point: Point) -> CellAnchor {
+    CellAnchor {
+        cell: term
+            .terminal
+            .track_grid_ref(screen_point(term, point))
+            .expect("track cell"),
+        screen: term.terminal.active_screen().expect("read active screen"),
+    }
+}
+
 pub(super) fn display_offset(term: &Term) -> usize {
     viewport_offset(&term.terminal)
 }
@@ -1362,13 +1390,7 @@ pub(super) fn anchor_command_output(term: &mut Term, point: Point) -> bool {
     if command_output_at(term, point).is_none() {
         return false;
     }
-    term.command_output_anchor = Some(CommandOutputAnchor {
-        cell: term
-            .terminal
-            .track_grid_ref(screen_point(term, point))
-            .expect("track command output"),
-        screen: term.terminal.active_screen().expect("read active screen"),
-    });
+    term.command_output_anchor = Some(anchor_cell(term, point));
     true
 }
 
@@ -1483,20 +1505,32 @@ fn ghostty_selection<'t>(term: &'t Term, selection: &Selection) -> Option<Ghostt
     }
     let (first, last) = match selection.ty {
         SelectionType::Simple => simple_range(screen_columns(term), start, end)?,
-        SelectionType::Semantic => (word_start(term, start.point), word_end(term, end.point)),
+        SelectionType::Semantic => {
+            if start.point == end.point
+                && let Some(bracket) = matching_bracket(term, start.point)
+            {
+                (start.point.min(bracket), start.point.max(bracket))
+            } else {
+                (word_start(term, start.point), word_end(term, end.point))
+            }
+        }
         SelectionType::Lines => (line_start(term, start.point), line_end(term, end.point)),
-    };
-    let grid_ref = |point| {
-        term.terminal
-            .grid_ref(screen_point(term, point))
-            .expect("resolve selection point")
     };
     Some(GhosttySelection::new(
         &term.terminal,
-        grid_ref(first),
-        grid_ref(last),
+        grid_ref_at(term, first),
+        grid_ref_at(term, last),
         false,
     ))
+}
+
+/// Whether no cell's middle lies between a simple selection's ends.
+fn is_empty_range(start: SelectionAnchor, end: SelectionAnchor) -> bool {
+    (start.point == end.point && start.side == end.side)
+        || (start.side == SelectionSide::Right
+            && end.side == SelectionSide::Left
+            && start.point.line == end.point.line
+            && start.point.column + 1 == end.point.column)
 }
 
 /// A side says which half of a cell the pointer was on; a cell is selected
@@ -1506,12 +1540,7 @@ fn simple_range(
     mut start: SelectionAnchor,
     mut end: SelectionAnchor,
 ) -> Option<(Point, Point)> {
-    let is_empty = (start.point == end.point && start.side == end.side)
-        || (start.side == SelectionSide::Right
-            && end.side == SelectionSide::Left
-            && start.point.line == end.point.line
-            && start.point.column + 1 == end.point.column);
-    if is_empty {
+    if is_empty_range(start, end) {
         return None;
     }
     if end.side == SelectionSide::Left && start.point != end.point {
@@ -1548,6 +1577,14 @@ fn next_point(term: &Term, point: Point) -> Option<Point> {
     }
 }
 
+fn step(term: &Term, point: Point, forward: bool) -> Option<Point> {
+    if forward {
+        next_point(term, point)
+    } else {
+        previous_point(term, point)
+    }
+}
+
 /// Whether the line continues on the next one.
 fn line_wraps(term: &Term, line: i32) -> bool {
     row_is_wrapped(term, (line + history_rows(term) as i32) as u32)
@@ -1568,6 +1605,37 @@ fn cell_char(term: &Term, point: Point) -> Option<char> {
     }
     let character = cell.codepoint().expect("read cell codepoint");
     Some(if character == '\0' { ' ' } else { character })
+}
+
+/// The bracket that closes or opens the one at `point`.
+fn matching_bracket(term: &Term, point: Point) -> Option<Point> {
+    let bracket = cell_char(term, point)?;
+    let (partner, forward) = BRACKET_PAIRS.iter().find_map(|&(open, close)| {
+        if bracket == open {
+            Some((close, true))
+        } else if bracket == close {
+            Some((open, false))
+        } else {
+            None
+        }
+    })?;
+    let mut depth = 0;
+    let mut current = point;
+    while let Some(next) = step(term, current, forward)
+        && (next.line - point.line).abs() <= MAX_BRACKET_SEARCH_LINES
+    {
+        current = next;
+        let character = cell_char(term, current);
+        if character == Some(bracket) {
+            depth += 1;
+        } else if character == Some(partner) {
+            if depth == 0 {
+                return Some(current);
+            }
+            depth -= 1;
+        }
+    }
+    None
 }
 
 fn is_word_boundary(term: &Term, point: Point) -> bool {
@@ -1632,14 +1700,7 @@ fn line_end(term: &Term, mut point: Point) -> Point {
 
 pub(super) fn selection_text(term: &Term) -> Option<String> {
     let selection = term.terminal.selection().expect("read selection")?;
-    let mut formatter = Formatter::new(&term.terminal).expect("create formatter");
-    let bytes = formatter
-        .set_selection(Some(selection))
-        .and_then(|formatter| formatter.set_unwrap(true))
-        .and_then(|formatter| formatter.set_trim(true))
-        .and_then(|formatter| formatter.format_alloc(None))
-        .expect("format selection");
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    let mut text = format_text(term, selection, true);
     // Whole lines include their line break, as in alacritty.
     if term
         .selection
@@ -1818,23 +1879,305 @@ fn physical_key(key: &str) -> Key {
     }
 }
 
-// --- Vi mode (not supported by this backend yet) ---
+// --- Vi mode ---
 
-/// Without motions and a cursor to move, vi mode would only swallow typing.
-pub(super) const SUPPORTS_VI_MODE: bool = false;
+/// Vi mode's cursor, kept within view. `None` while vi mode is off.
+fn vi_cursor(term: &Term) -> Option<Point> {
+    let mut point = vi_cursor_cell(term)?;
+    let first_visible = -(display_offset(term) as i32);
+    let last_visible = first_visible + screen_rows(term) as i32 - 1;
+    point.line = point.line.clamp(first_visible, last_visible);
+    Some(point)
+}
 
-pub(super) fn toggle_vi_mode(_term: &mut Term) {}
+/// The cell vi mode's cursor was put on, wherever output has moved it.
+fn vi_cursor_cell(term: &Term) -> Option<Point> {
+    let anchor = term.vi_cursor.as_ref()?;
+    let cell = (anchor.screen == term.terminal.active_screen().expect("read active screen"))
+        .then(|| anchor.cell.point(PointSpace::Screen))
+        .and_then(|point| point.expect("resolve vi cursor"));
+    Some(match cell {
+        Some(coordinate) => zed_point(term, coordinate),
+        // The cell left the scrollback, or the program switched screens.
+        None => Point::new(-(display_offset(term) as i32), 0),
+    })
+}
 
-pub(super) fn vi_motion(_term: &mut Term, _motion: ViMotion) {}
+pub(super) fn toggle_vi_mode(term: &mut Term) {
+    term.vi_cursor = if term.vi_cursor.is_some() {
+        None
+    } else {
+        let display_offset = display_offset(term) as i32;
+        let cursor = Point::new(
+            cursor_line(term),
+            usize::from(term.terminal.cursor_x().expect("read cursor column")),
+        );
+        let is_visible = cursor.line + display_offset < screen_rows(term) as i32;
+        Some(anchor_cell(
+            term,
+            if is_visible {
+                cursor
+            } else {
+                Point::new(-display_offset, 0)
+            },
+        ))
+    };
+    term.events.send(TerminalBackendEvent::CursorBlinkingChange);
+}
+
+pub(super) fn vi_motion(term: &mut Term, motion: ViMotion) {
+    let Some(point) = vi_cursor(term) else {
+        return;
+    };
+    let point = vi_motion_target(term, point, motion);
+    scroll_into_view(term, point);
+    move_vi_cursor(term, point);
+}
 
 pub(super) fn vi_goto_point(term: &mut Term, point: Point) {
     scroll_to_point(term, point);
+    if term.vi_cursor.is_some() {
+        move_vi_cursor(term, point);
+    }
 }
 
-pub(super) fn update_vi_cursor_for_scroll(_term: &mut Term, _scroll: Scroll) {}
+/// Moves the cursor and the end of the selection, if there is one.
+fn move_vi_cursor(term: &mut Term, point: Point) {
+    term.vi_cursor = Some(anchor_cell(term, point));
+    // Brings the selection's start up to date with scrolled output.
+    install_selection(term);
+    let Some(tracked) = &mut term.selection else {
+        return;
+    };
+    let selection = &mut tracked.selection;
+    let (start, end) = if selection.start.point <= selection.end.point {
+        (selection.start, selection.end)
+    } else {
+        (selection.end, selection.start)
+    };
+    if selection.ty == SelectionType::Simple && is_empty_range(start, end) {
+        return;
+    }
+    extend_selection(term, point);
+}
 
-pub(super) fn update_selection_to_vi_cursor(_term: &mut Term) -> Option<Point> {
-    None
+/// Moves the selection's end, keeping both its first cell and `point` selected.
+fn extend_selection(term: &mut Term, point: Point) -> bool {
+    let Some(tracked) = &mut term.selection else {
+        return false;
+    };
+    let selection = &mut tracked.selection;
+    let (start_side, end_side) = if selection.start.point > point {
+        (SelectionSide::Right, SelectionSide::Left)
+    } else {
+        (SelectionSide::Left, SelectionSide::Right)
+    };
+    selection.start.side = start_side;
+    selection.update(point, end_side);
+    install_selection(term);
+    true
+}
+
+pub(super) fn update_vi_cursor_for_scroll(term: &mut Term, scroll: Scroll) {
+    let Some(point) = vi_cursor_cell(term) else {
+        return;
+    };
+    let rows = screen_rows(term) as i32;
+    let first_line = -(history_rows(term) as i32);
+    let last_line = rows - 1;
+    let scrolled = |lines: i32| {
+        let line = (point.line - lines).clamp(first_line, last_line);
+        Point::new(line, first_occupied_column(term, line).unwrap_or(0))
+    };
+    let point = match scroll {
+        Scroll::Delta(delta) => scrolled(delta),
+        Scroll::PageUp => scrolled(rows),
+        Scroll::PageDown => scrolled(-rows),
+        Scroll::Top => Point::new(first_line, 0),
+        Scroll::Bottom => Point::new(last_line, 0),
+    };
+    term.vi_cursor = Some(anchor_cell(term, point));
+}
+
+pub(super) fn update_selection_to_vi_cursor(term: &mut Term) -> Option<Point> {
+    let point = vi_cursor(term)?;
+    // Brings the selection's start up to date with scrolled output.
+    install_selection(term);
+    extend_selection(term, point).then_some(point)
+}
+
+/// Scrolls just far enough to show `point`.
+fn scroll_into_view(term: &mut Term, point: Point) {
+    let first_visible = -(display_offset(term) as i32);
+    let last_visible = first_visible + screen_rows(term) as i32 - 1;
+    if point.line < first_visible {
+        scroll_display(term, Scroll::Delta(first_visible - point.line));
+    } else if point.line > last_visible {
+        scroll_display(term, Scroll::Delta(last_visible - point.line));
+    }
+}
+
+/// Where a motion leads, by alacritty's rules.
+fn vi_motion_target(term: &Term, point: Point, motion: ViMotion) -> Point {
+    let rows = screen_rows(term) as i32;
+    let first_line = -(history_rows(term) as i32);
+    let last_line = rows - 1;
+    let first_visible = -(display_offset(term) as i32);
+    let last_column = screen_columns(term) - 1;
+    let start_of = |line| Point::new(line, first_occupied_column(term, line).unwrap_or(0));
+    match motion {
+        ViMotion::Up => Point::new((point.line - 1).max(first_line), point.column),
+        ViMotion::Down => Point::new((point.line + 1).min(last_line), point.column),
+        ViMotion::Left => {
+            let point = wide_edge(term, point, false);
+            if point.column > 0 {
+                Point::new(point.line, point.column - 1)
+            } else if point.line > first_line && line_wraps(term, point.line - 1) {
+                Point::new(point.line - 1, last_column)
+            } else {
+                point
+            }
+        }
+        ViMotion::Right => {
+            let point = wide_edge(term, point, true);
+            if point.column < last_column {
+                Point::new(point.line, point.column + 1)
+            } else if point.line < last_line && line_wraps(term, point.line) {
+                Point::new(point.line + 1, 0)
+            } else {
+                point
+            }
+        }
+        ViMotion::First => {
+            let point = wide_edge(term, point, false);
+            if point.column > 0 {
+                Point::new(point.line, 0)
+            } else {
+                line_start(term, point)
+            }
+        }
+        ViMotion::Last => {
+            let point = wide_edge(term, point, true);
+            let occupied = last_occupied_column(term, point.line).unwrap_or(0);
+            if point.column < occupied {
+                Point::new(point.line, occupied)
+            } else if point.column == last_column && line_wraps(term, point.line) {
+                let line = line_end(term, point).line;
+                Point::new(
+                    line,
+                    last_occupied_column(term, line).unwrap_or(last_column),
+                )
+            } else {
+                Point::new(point.line, last_column)
+            }
+        }
+        ViMotion::FirstOccupied => first_occupied(term, wide_edge(term, point, false)),
+        ViMotion::High => start_of(first_visible),
+        ViMotion::Middle => start_of((first_visible + rows / 2 - 1).max(first_line)),
+        ViMotion::Low => start_of(first_visible + rows - 1),
+        ViMotion::WordLeft => word_edge(term, point, false),
+        ViMotion::WordRight => next_word(term, point),
+        ViMotion::WordRightEnd => word_edge(term, point, true),
+        ViMotion::Bracket => matching_bracket(term, point).unwrap_or(point),
+        ViMotion::ParagraphUp => Point::new(
+            (first_line..point.line)
+                .rev()
+                .skip_while(|&line| first_occupied_column(term, line).is_none())
+                .find(|&line| first_occupied_column(term, line).is_none())
+                .unwrap_or(first_line),
+            0,
+        ),
+        ViMotion::ParagraphDown => Point::new(
+            (point.line..last_line)
+                .skip_while(|&line| first_occupied_column(term, line).is_none())
+                .find(|&line| first_occupied_column(term, line).is_none())
+                .unwrap_or(last_line),
+            0,
+        ),
+    }
+}
+
+fn cell_width(term: &Term, point: Point) -> CellWide {
+    grid_ref_at(term, point)
+        .cell()
+        .and_then(|cell| cell.wide())
+        .expect("read cell width")
+}
+
+/// The first or last cell of the character at `point`. The spacer that ends a
+/// row when a wide character doesn't fit counts as part of that character.
+fn wide_edge(term: &Term, point: Point, forward: bool) -> Point {
+    match (cell_width(term, point), forward) {
+        (CellWide::Wide, true) => Point::new(point.line, point.column + 1),
+        (CellWide::SpacerHead, true) => match next_point(term, point) {
+            Some(wide) => Point::new(wide.line, wide.column + 1),
+            None => point,
+        },
+        (CellWide::Wide | CellWide::SpacerTail, false) => {
+            let wide = if cell_width(term, point) == CellWide::SpacerTail {
+                Point::new(point.line, point.column - 1)
+            } else {
+                point
+            };
+            previous_point(term, wide)
+                .filter(|&previous| cell_width(term, previous) == CellWide::SpacerHead)
+                .unwrap_or(wide)
+        }
+        _ => point,
+    }
+}
+
+fn is_blank(term: &Term, point: Point) -> bool {
+    cell_char(term, point) == Some(' ')
+}
+
+fn first_occupied_column(term: &Term, line: i32) -> Option<usize> {
+    (0..screen_columns(term)).find(|&column| !is_blank(term, Point::new(line, column)))
+}
+
+fn last_occupied_column(term: &Term, line: i32) -> Option<usize> {
+    (0..screen_columns(term)).rfind(|&column| !is_blank(term, Point::new(line, column)))
+}
+
+/// The row's first character, or when already there, the first of the whole
+/// wrapped line.
+fn first_occupied(term: &Term, point: Point) -> Point {
+    let last_column = screen_columns(term) - 1;
+    let in_row = first_occupied_column(term, point.line);
+    if in_row != Some(point.column) && (in_row.is_some() || point.column != last_column) {
+        return Point::new(point.line, in_row.unwrap_or(last_column));
+    }
+    let first_line = line_start(term, point).line;
+    let last_line = line_end(term, point).line;
+    (first_line..=last_line)
+        .find_map(|line| Some(Point::new(line, first_occupied_column(term, line)?)))
+        .unwrap_or(Point::new(last_line, last_column))
+}
+
+/// The start of the word before `point`, or going forward, the end of the one
+/// after it. Only blanks separate words.
+fn word_edge(term: &Term, point: Point, forward: bool) -> Point {
+    let mut point = wide_edge(term, point, forward);
+    for skip_blanks in [true, false] {
+        while let Some(next) = step(term, point, forward)
+            && is_blank(term, next) == skip_blanks
+        {
+            point = next;
+        }
+    }
+    point
+}
+
+fn next_word(term: &Term, point: Point) -> Point {
+    let mut point = wide_edge(term, point, true);
+    for skip_blanks in [false, true] {
+        while is_blank(term, point) == skip_blanks
+            && let Some(next) = next_point(term, point)
+        {
+            point = next;
+        }
+    }
+    point
 }
 
 // --- Content ---
@@ -1865,6 +2208,9 @@ fn modes(term: &Term) -> Modes {
     }
     if is_alt_screen(term) {
         modes.insert(Modes::ALT_SCREEN);
+    }
+    if term.vi_cursor.is_some() {
+        modes.insert(Modes::VI);
     }
     modes
 }
@@ -1936,6 +2282,7 @@ impl Renderer {
                 shape: CursorShape::Block,
                 point: Point::new(0, 0),
             },
+            cursor_style: CursorShape::Block,
             cursor_blinking: false,
             held_since: None,
             holds_allowed: false,
@@ -2011,15 +2358,16 @@ impl Renderer {
         }
         snapshot.clean().expect("mark render state clean");
 
-        let shape = if !cursor_state.visible {
-            CursorShape::Hidden
+        self.cursor_style = match cursor_state.visual_style {
+            CursorStyle::Bar => CursorShape::Bar,
+            CursorStyle::Underline => CursorShape::Underline,
+            CursorStyle::BlockHollow => CursorShape::HollowBlock,
+            _ => CursorShape::Block,
+        };
+        let shape = if cursor_state.visible {
+            self.cursor_style
         } else {
-            match cursor_state.visual_style {
-                CursorStyle::Bar => CursorShape::Bar,
-                CursorStyle::Underline => CursorShape::Underline,
-                CursorStyle::BlockHollow => CursorShape::HollowBlock,
-                _ => CursorShape::Block,
-            }
+            CursorShape::Hidden
         };
         let mut point = Point::new(
             i32::from(terminal.cursor_y().expect("read cursor row")),
@@ -2062,6 +2410,7 @@ impl Renderer {
             cells,
             display_offset,
             cursor: self.cursor,
+            cursor_style: self.cursor_style,
             cursor_char,
             cursor_blinking: self.cursor_blinking,
             images: self.placements.clone(),
@@ -2547,13 +2896,24 @@ pub(super) fn make_content(term: &Term, last_content: &Content) -> Content {
     let Frame {
         cells,
         display_offset,
-        cursor,
-        cursor_char,
+        mut cursor,
+        cursor_style,
+        mut cursor_char,
         cursor_blinking,
         images,
     } = term.renderer.borrow_mut().display_frame(&term.terminal);
     if cursor_blinking != term.cursor_blinking.replace(cursor_blinking) {
         term.events.send(TerminalBackendEvent::CursorBlinkingChange);
+    }
+    if let Some(mut point) = vi_cursor(term) {
+        if cell_width(term, point) == CellWide::SpacerTail {
+            point.column -= 1;
+        }
+        cursor = Cursor {
+            shape: cursor_style,
+            point,
+        };
+        cursor_char = cell_char(term, point).unwrap_or(' ');
     }
     let columns = screen_columns(term);
     let screen_lines = screen_rows(term);
@@ -2611,16 +2971,22 @@ pub(super) fn renderable_cells(term: &Term) -> RenderableCells<'static> {
 
 /// All text in the terminal, scrollback included.
 pub(super) fn content_text(term: &Term) -> String {
-    let Some(all) = term.terminal.select_all().expect("select all") else {
-        return String::new();
-    };
+    match term.terminal.select_all().expect("select all") {
+        Some(all) => format_text(term, all, true),
+        None => String::new(),
+    }
+}
+
+/// The selected text without trailing blanks, a line per row unless wrapped
+/// lines are joined.
+fn format_text(term: &Term, selection: GhosttySelection<'_>, join_wrapped: bool) -> String {
     let mut formatter = Formatter::new(&term.terminal).expect("create formatter");
     let bytes = formatter
-        .set_selection(Some(all))
-        .and_then(|formatter| formatter.set_unwrap(true))
+        .set_selection(Some(selection))
+        .and_then(|formatter| formatter.set_unwrap(join_wrapped))
         .and_then(|formatter| formatter.set_trim(true))
         .and_then(|formatter| formatter.format_alloc(None))
-        .expect("format terminal content");
+        .expect("format text");
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -2683,39 +3049,45 @@ pub(super) unsafe fn append_text_to_term(term: &mut Term, text_lines: &[&str]) {
 
 // --- Search and hyperlinks ---
 
-/// libghostty matches literal text, ignoring the case of ASCII letters.
 impl Search {
-    pub const SUPPORTS_REGEX: bool = false;
-
-    pub fn new(_regex: &str) -> Option<Self> {
-        None
+    /// Ignores case unless the pattern has an uppercase letter.
+    pub fn new(regex: &str) -> Option<Self> {
+        let has_uppercase = regex.chars().any(char::is_uppercase);
+        Some(Self {
+            search: SearchData::Regex(
+                regex::RegexBuilder::new(regex)
+                    .case_insensitive(!has_uppercase)
+                    .build()
+                    .ok()?,
+            ),
+        })
     }
 
+    /// libghostty matches literal text, ignoring the case of ASCII letters.
     pub fn literal(text: &str) -> Option<Self> {
         Some(Self {
-            search: SearchData {
-                needle: text.to_owned(),
-            },
+            search: SearchData::Literal(text.to_owned()),
         })
     }
 }
 
 /// Matches on the active screen, scrollback included, from oldest to newest.
 pub(super) fn search_matches(term: &mut Term, searcher: Search) -> Vec<Range> {
-    let history = history_rows(term) as i32;
-    let terminal = &mut term.terminal;
-    let mut search = GhosttySearch::new(terminal).expect("create search");
+    match searcher.search {
+        SearchData::Literal(needle) => literal_matches(term, &needle),
+        SearchData::Regex(regex) => regex_matches(term, &regex),
+    }
+}
+
+fn literal_matches(term: &mut Term, needle: &str) -> Vec<Range> {
+    let mut search = GhosttySearch::new(&term.terminal).expect("create search");
     search
-        .set_needle(terminal, searcher.search.needle.as_bytes())
+        .set_needle(&mut term.terminal, needle.as_bytes())
         .expect("set search needle");
+    let term = &*term;
+    let terminal = &term.terminal;
     search.run(terminal).expect("run search");
-    let point = |grid_ref| {
-        let coordinate = terminal
-            .point_from_grid_ref(grid_ref, PointSpace::Screen)
-            .expect("resolve match point")
-            .expect("match is on the active screen");
-        Point::new(coordinate.y as i32 - history, usize::from(coordinate.x))
-    };
+    let point = |grid_ref| grid_ref_point(term, grid_ref).expect("match is on the active screen");
     let mut storage = MatchBuffer::new();
     search
         .matches(terminal, &mut storage)
@@ -2723,6 +3095,64 @@ pub(super) fn search_matches(term: &mut Term, searcher: Search) -> Vec<Range> {
         .rev()
         .map(|found| Range::new(point(found.start()), point(found.end())))
         .collect()
+}
+
+/// Matches within each line, joined where it wraps.
+fn regex_matches(term: &Term, regex: &regex::Regex) -> Vec<Range> {
+    let columns = screen_columns(term);
+    let last_row = total_lines(term) - 1;
+    let history = history_rows(term) as i32;
+    let every_row = GhosttySelection::new(
+        &term.terminal,
+        grid_ref_at(term, Point::new(-history, 0)),
+        grid_ref_at(term, Point::new(screen_rows(term) as i32 - 1, columns - 1)),
+        false,
+    );
+    // The formatter's own joining drops some blanks and wrapped blank rows,
+    // which would put matches on the wrong cells.
+    let text = format_text(term, every_row, false);
+    let mut text_rows = text.split('\n');
+    let mut matches = Vec::new();
+    let mut line = String::new();
+    let mut row = 0;
+    while row <= last_row {
+        let start = Point::new(row as i32 - history, 0);
+        line.clear();
+        // Rows below the last text are missing from the formatted text.
+        line.push_str(text_rows.next().unwrap_or_default());
+        let mut rows = 1;
+        while row < last_row && row_is_wrapped(term, row as u32) {
+            row += 1;
+            let width = rows * columns;
+            line.extend(std::iter::repeat_n(' ', width.saturating_sub(line.len())));
+            line.push_str(text_rows.next().unwrap_or_default());
+            rows += 1;
+        }
+        row += 1;
+        if line.is_ascii() {
+            // One byte per cell, so the cells need not be read, which is slow.
+            let point = |offset: usize| {
+                Point::new(start.line + (offset / columns) as i32, offset % columns)
+            };
+            matches.extend(
+                regex
+                    .find_iter(line.trim_end_matches(' '))
+                    .filter(|found| !found.is_empty())
+                    .map(|found| Range::new(point(found.start()), point(found.end() - 1))),
+            );
+        } else if rows > 1 || regex.is_match(&line) {
+            // Joined rows are padded by the byte, so only a single row's text
+            // can rule the line out.
+            let line = line_text(term, start);
+            matches.extend(
+                regex
+                    .find_iter(line.text.trim_end_matches(' '))
+                    .filter(|found| !found.is_empty())
+                    .map(|found| line.range(found.range())),
+            );
+        }
+    }
+    matches
 }
 
 const URL_REGEX: &str = r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://|zed://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`']+"#;
@@ -2786,14 +3216,12 @@ impl LineText {
             .position(|(_, start, end)| *start <= point && point <= *end)
     }
 
-    fn char_index_of_byte(&self, offset: usize) -> usize {
-        self.chars.partition_point(|(byte, _, _)| *byte < offset)
-    }
-
-    /// Grid range of the characters in `bytes`, which must be non-empty.
+    /// Grid range of the characters in `bytes`, which must be non-empty. A
+    /// combining mark counts as the character it is on.
     fn range(&self, bytes: StdRange<usize>) -> Range {
-        let first = self.char_index_of_byte(bytes.start);
-        let last = self.char_index_of_byte(bytes.end) - 1;
+        let index_at = |offset| self.chars.partition_point(|(byte, _, _)| *byte <= offset) - 1;
+        let first = index_at(bytes.start);
+        let last = index_at(bytes.end - 1);
         Range::new(self.chars[first].1, self.chars[last].2)
     }
 }
@@ -3986,6 +4414,318 @@ mod tests {
             backend_events(&mut events),
             ["PtyWrite(\u{1b}[?997;1n)", "PtyWrite(\u{1b}[?997;1n)",]
         );
+    }
+
+    #[test]
+    fn regex_search_finds_what_the_cells_show() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(
+            "\r\n\r\nerror: one\r\n    indented error 22  \r\n\r\n\
+             123456789漢 error\r\nab        cd\r\ncafe\u{301} Error\r\n\
+             a\tb\r\nlast error\r\n\r\n"
+                .as_bytes(),
+        );
+        for pattern in [
+            "error",
+            "Error",
+            "r+",
+            "^.",
+            ".$",
+            "[^ ]+",
+            "漢",
+            "é|e\u{301}",
+            "b +c",
+            "x*",
+            r"\d+",
+        ] {
+            let search = Search::new(pattern).expect("valid regex");
+            let SearchData::Regex(regex) = &search.search else {
+                unreachable!()
+            };
+            let mut expected = Vec::new();
+            let mut line = -(history_rows(&term) as i32);
+            while line < screen_rows(&term) as i32 {
+                let cells = super::line_text(&term, Point::new(line, 0));
+                expected.extend(
+                    regex
+                        .find_iter(cells.text.trim_end_matches(' '))
+                        .filter(|found| !found.is_empty())
+                        .map(|found| cells.range(found.range())),
+                );
+                line = line_end(&term, Point::new(line, 0)).line + 1;
+            }
+            assert_eq!(expected.is_empty(), pattern == "x*", "{pattern}");
+            assert_eq!(search_matches(&mut term, search), expected, "{pattern}");
+        }
+        assert!(Search::new("(").is_none());
+    }
+
+    #[test]
+    fn vi_motions_match_alacritty() {
+        use alacritty_terminal::{
+            event::VoidListener,
+            index::{Column, Line, Point as AlacPoint},
+            term::{Config, Term as AlacTerm, test::TermSize},
+            vi_mode::{ViModeCursor, ViMotion as AlacMotion},
+            vte::ansi::Processor,
+        };
+
+        const COLUMNS: usize = 12;
+        const ROWS: usize = 7;
+        let output = "first (line [of] it)\r\n\r\n\r\n  indented {text that\r\nwraps} far beyond the row\r\n\
+             漢字 wide 漢字漢字漢字\r\n12345678901漢 x\r\n<a>  b   \r\n\r\nend) of it\r\n   $";
+
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal
+            .resize(COLUMNS as u16, ROWS as u16, 1, 1)
+            .unwrap();
+        term.terminal.vt_write(output.as_bytes());
+        let mut reference = AlacTerm::new(
+            Config::default(),
+            &TermSize::new(COLUMNS, ROWS),
+            VoidListener,
+        );
+        Processor::<vte::ansi::StdSyncHandler>::new().advance(&mut reference, output.as_bytes());
+        let history = history_rows(&term) as i32;
+        assert!(history > 0);
+
+        toggle_vi_mode(&mut term);
+        for (motion, alacritty_motion) in [
+            (ViMotion::Up, AlacMotion::Up),
+            (ViMotion::Down, AlacMotion::Down),
+            (ViMotion::Left, AlacMotion::Left),
+            (ViMotion::Right, AlacMotion::Right),
+            (ViMotion::First, AlacMotion::First),
+            (ViMotion::Last, AlacMotion::Last),
+            (ViMotion::FirstOccupied, AlacMotion::FirstOccupied),
+            (ViMotion::High, AlacMotion::High),
+            (ViMotion::Middle, AlacMotion::Middle),
+            (ViMotion::Low, AlacMotion::Low),
+            (ViMotion::WordLeft, AlacMotion::WordLeft),
+            (ViMotion::WordRight, AlacMotion::WordRight),
+            (ViMotion::WordRightEnd, AlacMotion::WordRightEnd),
+            (ViMotion::Bracket, AlacMotion::Bracket),
+            (ViMotion::ParagraphUp, AlacMotion::ParagraphUp),
+            (ViMotion::ParagraphDown, AlacMotion::ParagraphDown),
+        ] {
+            for line in -history..ROWS as i32 {
+                for column in 0..COLUMNS {
+                    let start = AlacPoint::new(Line(line), Column(column));
+                    reference.scroll_to_point(start);
+                    let expected =
+                        ViModeCursor::new(start).motion(&mut reference, alacritty_motion);
+
+                    scroll_into_view(&mut term, Point::new(line, column));
+                    term.vi_cursor = Some(anchor_cell(&term, Point::new(line, column)));
+                    vi_motion(&mut term, motion);
+                    let expected = Point::new(expected.point.line.0, expected.point.column.0);
+                    assert_eq!(
+                        vi_cursor(&term),
+                        Some(expected),
+                        "{motion:?} from {line}, {column}"
+                    );
+                    assert_eq!(
+                        display_offset(&term),
+                        reference.grid().display_offset(),
+                        "scroll after {motion:?} from {line}, {column}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vi_mode_shows_its_own_cursor() {
+        let (term, _events) = test_term(SettingsCursorShape::Bar);
+        let mut term = term.lock();
+        term.terminal.vt_write("one\r\n漢 $\x1b[?25l".as_bytes());
+        let content = |term: &Term| make_content(term, &Content::default());
+        assert_eq!(content(&term).cursor.shape, CursorShape::Hidden);
+
+        toggle_vi_mode(&mut term);
+        let shown = content(&term);
+        assert!(shown.mode.contains(Modes::VI));
+        assert_eq!(shown.cursor.shape, CursorShape::Bar);
+        assert_eq!(shown.cursor.point, Point::new(1, 4));
+
+        vi_goto_point(&mut term, Point::new(1, 1));
+        let shown = content(&term);
+        assert_eq!(shown.cursor.point, Point::new(1, 0));
+        assert_eq!(shown.cursor_char, '漢');
+
+        toggle_vi_mode(&mut term);
+        let hidden = content(&term);
+        assert!(!hidden.mode.contains(Modes::VI));
+        assert_eq!(hidden.cursor.shape, CursorShape::Hidden);
+    }
+
+    #[test]
+    fn the_vi_cursor_follows_scrolled_output() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"one\r\ntwo\r\nthree");
+        toggle_vi_mode(&mut term);
+        vi_goto_point(&mut term, Point::new(1, 2));
+        term.terminal.vt_write(b"\r\nfour\r\nfive");
+        assert_eq!(vi_cursor(&term), Some(Point::new(0, 2)), "stays in view");
+        scroll_display(&mut term, Scroll::Delta(1));
+        assert_eq!(vi_cursor(&term), Some(Point::new(-1, 2)));
+        scroll_display(&mut term, Scroll::Bottom);
+
+        // Another screen has none of its cells.
+        term.terminal.vt_write(b"\x1b[?1049h");
+        assert_eq!(vi_cursor(&term), Some(Point::new(0, 0)));
+        vi_motion(&mut term, ViMotion::Down);
+        assert_eq!(vi_cursor(&term), Some(Point::new(1, 0)));
+    }
+
+    #[test]
+    fn vi_motions_extend_the_selection() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"one two\r\nsix ten");
+        toggle_vi_mode(&mut term);
+        vi_goto_point(&mut term, Point::new(0, 4));
+        let start = Selection::new(
+            SelectionType::Simple,
+            Point::new(0, 4),
+            SelectionSide::Right,
+        );
+        set_selection(&mut term, Some(&start));
+        vi_motion(&mut term, ViMotion::Right);
+        assert_eq!(
+            selection_text(&term),
+            None,
+            "empty until a cell is included"
+        );
+
+        update_selection(&mut term, Point::new(0, 4), SelectionSide::Left);
+        vi_motion(&mut term, ViMotion::Right);
+        assert_eq!(selection_text(&term).as_deref(), Some("two"));
+        vi_motion(&mut term, ViMotion::First);
+        assert_eq!(selection_text(&term).as_deref(), Some("one t"));
+        vi_motion(&mut term, ViMotion::Down);
+        assert_eq!(selection_text(&term).as_deref(), Some("two\ns"));
+    }
+
+    #[test]
+    fn scrolling_back_in_vi_mode_keeps_the_selections_first_cell() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal
+            .vt_write(b"abcdef\r\nabcdef\r\nabcdef\r\nabcdef\r\nabcdef");
+        toggle_vi_mode(&mut term);
+        vi_goto_point(&mut term, Point::new(0, 2));
+        let start = Selection::new(
+            SelectionType::Simple,
+            Point::new(0, 2),
+            SelectionSide::Right,
+        );
+        set_selection(&mut term, Some(&start));
+        // Sent ahead of each motion.
+        update_selection(&mut term, Point::new(0, 2), SelectionSide::Left);
+        vi_motion(&mut term, ViMotion::Right);
+        assert_eq!(selection_text(&term).as_deref(), Some("cd"));
+
+        scroll_display(&mut term, Scroll::Top);
+        update_vi_cursor_for_scroll(&mut term, Scroll::Top);
+        assert_eq!(
+            update_selection_to_vi_cursor(&mut term),
+            Some(Point::new(-2, 0))
+        );
+        assert_eq!(
+            selection_text(&term).as_deref(),
+            Some("abcdef\nabcdef\nabc")
+        );
+    }
+
+    #[test]
+    fn regex_search_stays_aligned_with_the_rows() {
+        let found = |columns: u16, rows: u16, output: &str, resized: Option<u16>, pattern: &str| {
+            let (term, _events) = test_term(SettingsCursorShape::Block);
+            let mut term = term.lock();
+            term.terminal.resize(columns, rows, 1, 1).unwrap();
+            term.terminal.vt_write(output.as_bytes());
+            if let Some(columns) = resized {
+                term.terminal.resize(columns, rows, 1, 1).unwrap();
+            }
+            search_matches(&mut term, Search::new(pattern).unwrap())
+                .into_iter()
+                .map(|range| {
+                    let text: String = (range.start().column..=range.end().column)
+                        .filter_map(|column| {
+                            cell_char(&term, Point::new(range.start().line, column))
+                        })
+                        .collect();
+                    (range.start(), range.end(), text)
+                })
+                .collect::<Vec<_>>()
+        };
+        let hit = |line, first, last, text: &str| {
+            vec![(
+                Point::new(line, first),
+                Point::new(line, last),
+                text.to_owned(),
+            )]
+        };
+
+        // A match on a combining mark alone, in the last column.
+        assert_eq!(
+            found(4, 3, "cafe\u{301}", None, r"\u{301}"),
+            hit(0, 3, 3, "e")
+        );
+        // A blank row that wraps: before a wide character, erased, reflowed.
+        assert_eq!(
+            found(10, 4, "\x1b[10G漢\r\nerr", None, "err"),
+            hit(2, 0, 2, "err")
+        );
+        assert_eq!(
+            found(
+                10,
+                4,
+                "0123456789ab\x1b[1;10H\x1b[1K\x1b[3;1Herr",
+                None,
+                "err"
+            ),
+            hit(2, 0, 2, "err")
+        );
+        assert_eq!(
+            found(30, 5, "a\x1b[25Gb\r\nerr", Some(10), "err"),
+            hit(3, 0, 2, "err")
+        );
+        // A wrapped row with a trailing blank, then a rewritten row.
+        assert_eq!(
+            found(10, 2, "\r\n012345678 x\r\n\x1b[H\x1b[2Jan err", None, "err"),
+            hit(0, 3, 5, "err")
+        );
+        // A continued row whose start was erased, below a short row.
+        assert_eq!(
+            found(
+                10,
+                4,
+                "0123456789ab err\x1b[2;2H\x1b[1J\x1b[1;1Hhi",
+                None,
+                "err"
+            ),
+            hit(1, 3, 5, "err")
+        );
+    }
+
+    #[test]
+    fn double_clicking_a_bracket_selects_to_its_partner() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal.vt_write(b"f(a(b)\r\nc) d)");
+        let mut select_at = |point| {
+            select(&mut term, SelectionType::Semantic, point, point);
+            selection_text(&term)
+        };
+        assert_eq!(select_at(Point::new(0, 1)).as_deref(), Some("(a(b)\nc)"));
+        assert_eq!(select_at(Point::new(1, 1)).as_deref(), Some("(a(b)\nc)"));
+        assert_eq!(select_at(Point::new(0, 3)).as_deref(), Some("(b)"));
+        assert_eq!(select_at(Point::new(0, 4)).as_deref(), Some("b"));
     }
 
     #[test]
