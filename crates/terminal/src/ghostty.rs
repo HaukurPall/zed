@@ -577,6 +577,7 @@ fn register_effects(
         .with_on_program_status()?
         .with_on_semantic_prompt()?
         .with_on_pwd_changed()?
+        .with_on_reset()?
         .with_on_render_hold()?;
     if clipboard_writes {
         effects.with_on_clipboard_write()?;
@@ -765,6 +766,15 @@ impl effect::OnPwdChanged for EffectHandler {
                 String::from_utf8_lossy(pwd)
             );
         }
+    }
+}
+
+impl effect::OnReset for EffectHandler {
+    fn on_reset(&mut self, _: &GhosttyTerminal<'_>) {
+        // A reset clears the title without reporting the change. It clears the
+        // working directory too, but the shell is still where it was, so its
+        // last report stays in use.
+        self.events.send(TerminalBackendEvent::ResetTitle)
     }
 }
 
@@ -2633,13 +2643,16 @@ pub(super) fn last_non_empty_lines(term: &Term, line_count: usize) -> Vec<String
     lines
 }
 
-/// Clears the scrollback and moves the cursor's line to the top of the screen.
+/// Clears everything but the cursor's line and moves that line to the top of the screen.
 pub(super) fn clear_saved_screen(term: &mut Term) {
     let cursor_row = term.terminal.cursor_y().expect("read cursor row");
     let column = term.terminal.cursor_x().expect("read cursor column");
     let mut sequence = String::from("\x1b[3J");
     if cursor_row > 0 {
         sequence.push_str(&format!("\x1b[{cursor_row}S\x1b[3J"));
+    }
+    if screen_rows(term) > 1 {
+        sequence.push_str("\x1b[2;1H\x1b[J");
     }
     sequence.push_str(&format!("\x1b[1;{}H", column + 1));
     write_from_ground(&mut term.terminal, sequence.as_bytes());
@@ -3725,6 +3738,47 @@ mod tests {
                 "PromptStart",
             ]
         );
+    }
+
+    #[test]
+    fn a_full_reset_clears_the_title_and_keeps_the_working_directory() {
+        let (term, mut events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal
+            .vt_write(b"\x1b]2;build\x1b\\\x1b]7;file://localhost/tmp\x1b\\");
+        backend_events(&mut events);
+        term.terminal.vt_write(b"\x1bc");
+        assert_eq!(
+            backend_events(&mut events),
+            ["Progress(None)", "ProgramStatusClear(\"\")", "ResetTitle"]
+        );
+    }
+
+    #[test]
+    fn clearing_keeps_only_the_cursors_line() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        term.terminal
+            .vt_write(b"old\r\n$ command\r\nbelow\x1b[2;4H");
+        clear_saved_screen(&mut term);
+        let frame = live_frame(&term);
+        assert_eq!(line_text(&frame, 0), "$ command");
+        for line in 1..screen_rows(&term) as i32 {
+            assert_eq!(line_text(&frame, line), "", "line {line}");
+        }
+        assert_eq!(history_rows(&term), 0);
+        assert_eq!(frame.cursor.point, Point::new(0, 3));
+    }
+
+    #[test]
+    fn clearing_a_single_row_screen_keeps_its_line() {
+        let (term, _events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        let columns = term.terminal.cols().unwrap();
+        term.terminal.resize(columns, 1, 1, 1).unwrap();
+        term.terminal.vt_write(b"old\r\n$ command");
+        clear_saved_screen(&mut term);
+        assert_eq!(line_text(&live_frame(&term), 0), "$ command");
     }
 
     #[test]
