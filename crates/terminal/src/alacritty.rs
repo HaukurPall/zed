@@ -17,7 +17,8 @@ use alacritty_terminal::{
     },
     sync::FairMutex,
     term::{
-        Config, Osc52, RenderableCursor, SEMANTIC_ESCAPE_CHARS, Term as AlacTerm, TermMode,
+        ClipboardType, Config, Osc52, RenderableCursor, SEMANTIC_ESCAPE_CHARS, Term as AlacTerm,
+        TermMode,
         cell::{Cell as AlacCell, Flags, Hyperlink as AlacHyperlink},
         search::{Match, RegexIter, RegexSearch},
     },
@@ -384,7 +385,12 @@ impl From<AlacTermEvent> for TerminalBackendEvent {
             AlacTermEvent::MouseCursorDirty => Self::MouseCursorDirty,
             AlacTermEvent::Title(title) => Self::Title(title),
             AlacTermEvent::ResetTitle => Self::ResetTitle,
-            AlacTermEvent::ClipboardStore(_, data) => Self::ClipboardStore(data),
+            AlacTermEvent::ClipboardStore(ClipboardType::Clipboard, data) => {
+                Self::ClipboardStore(data)
+            }
+            AlacTermEvent::ClipboardStore(ClipboardType::Selection, data) => {
+                Self::PrimaryStore(data)
+            }
             AlacTermEvent::ClipboardLoad(_, format) => Self::ClipboardLoad(format),
             AlacTermEvent::ColorRequest(index, format) => Self::ColorRequest(index, format),
             AlacTermEvent::PtyWrite(output) => Self::PtyWrite(output),

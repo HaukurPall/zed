@@ -846,6 +846,7 @@ pub(crate) enum TerminalBackendEvent {
     Title(String),
     ResetTitle,
     ClipboardStore(String),
+    PrimaryStore(String),
     // libghostty answers this and the next requests itself.
     #[cfg_attr(feature = "ghostty", expect(dead_code, reason = "alacritty only"))]
     ClipboardLoad(ClipboardFormatter),
@@ -919,6 +920,7 @@ impl fmt::Debug for TerminalBackendEvent {
             Self::Title(title) => write!(f, "Title({title})"),
             Self::ResetTitle => f.write_str("ResetTitle"),
             Self::ClipboardStore(data) => write!(f, "ClipboardStore({data})"),
+            Self::PrimaryStore(data) => write!(f, "PrimaryStore({data})"),
             Self::ClipboardLoad(_) => f.write_str("ClipboardLoad"),
             Self::ColorRequest(index, _) => write!(f, "ColorRequest({index})"),
             Self::PtyWrite(output) => write!(f, "PtyWrite({output})"),
@@ -1894,6 +1896,14 @@ impl Terminal {
             }
             TerminalBackendEvent::ClipboardStore(data) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(data))
+            }
+            TerminalBackendEvent::PrimaryStore(data) => {
+                let item = ClipboardItem::new_string(data);
+                #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+                cx.write_to_primary(item);
+                // Other platforms have only the one clipboard.
+                #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+                cx.write_to_clipboard(item);
             }
             TerminalBackendEvent::ClipboardLoad(format) => {
                 self.write_to_pty(
