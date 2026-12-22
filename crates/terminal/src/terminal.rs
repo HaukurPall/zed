@@ -79,17 +79,16 @@ use gpui::{
 use crate::backend::current_child_signal_mask;
 use crate::backend::{
     CellData, GridIter, HyperlinkHandle, HyperlinkMatch, OutputParser, PtySender, RegexSearches,
-    SUPPORTS_VI_MODE, SearchData, Term, TermConfig, TermLock, anchor_command_output,
-    anchored_command_output, append_text_to_term, apply_config, clear_saved_screen, content_text,
-    cursor_blinking, cursor_line, display_offset, display_only_term_config, encode_key,
-    find_from_terminal_point, full_content_range, history_size, last_command_output,
-    last_non_empty_lines, make_content, new_term, open_pty, palette_color, pty_options,
-    pty_term_config, renderable_cells, resize, screen_lines, scroll_display, scroll_to_point,
-    scroll_to_prompt, search_matches, selection_text, set_default_cursor_style,
-    set_selection as set_term_selection, set_theme, shrink_to_used, spawn_event_loop,
-    toggle_vi_mode as toggle_term_vi_mode, total_lines, update_selection as update_term_selection,
-    update_selection_to_vi_cursor, update_vi_cursor_for_scroll, used_lines, vi_goto_point,
-    vi_motion,
+    SearchData, Term, TermConfig, TermLock, anchor_command_output, anchored_command_output,
+    append_text_to_term, apply_config, clear_saved_screen, content_text, cursor_blinking,
+    cursor_line, display_offset, display_only_term_config, encode_key, find_from_terminal_point,
+    full_content_range, history_size, last_command_output, last_non_empty_lines, make_content,
+    new_term, open_pty, palette_color, pty_options, pty_term_config, renderable_cells, resize,
+    screen_lines, scroll_display, scroll_to_point, scroll_to_prompt, search_matches,
+    selection_text, set_default_cursor_style, set_selection as set_term_selection, set_theme,
+    shrink_to_used, spawn_event_loop, toggle_vi_mode as toggle_term_vi_mode, total_lines,
+    update_selection as update_term_selection, update_selection_to_vi_cursor,
+    update_vi_cursor_for_scroll, used_lines, vi_goto_point, vi_motion,
 };
 use crate::mappings::colors::to_vte_rgb;
 
@@ -2795,9 +2794,7 @@ impl Terminal {
     }
 
     pub fn toggle_vi_mode(&mut self) {
-        if SUPPORTS_VI_MODE {
-            self.events.push_back(InternalEvent::ToggleViMode);
-        }
+        self.events.push_back(InternalEvent::ToggleViMode);
     }
 
     pub fn vi_motion(&mut self, keystroke: &Keystroke) {

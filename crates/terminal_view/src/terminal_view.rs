@@ -1407,7 +1407,7 @@ fn subscribe_for_terminal_events(
 
 fn search_for_query(query: &SearchQuery) -> Option<Search> {
     let str = query.as_str();
-    if query.is_regex() && Search::SUPPORTS_REGEX {
+    if query.is_regex() {
         if str == "." {
             return None;
         }
@@ -2184,7 +2184,7 @@ impl SearchableItem for TerminalView {
         SearchOptions {
             case: false,
             word: false,
-            regex: Search::SUPPORTS_REGEX,
+            regex: true,
             replacement: false,
             selection: false,
             select_all: false,
