@@ -33,8 +33,8 @@ use libghostty_vt::{
     Terminal as GhosttyTerminal,
     color::{Palette, Rgb as RgbColor},
     effect::{
-        self, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature, DeviceAttributes,
-        DeviceType, PrimaryDeviceAttributes, ProgramStatusState,
+        self, ClipboardLocation, ClipboardWriteError, ConformanceLevel, DeviceAttributeFeature,
+        DeviceAttributes, DeviceType, PrimaryDeviceAttributes, ProgramStatusState,
         ProgressState as GhosttyProgressState, SecondaryDeviceAttributes, SemanticPromptKind,
     },
     fmt::Formatter,
@@ -790,7 +790,12 @@ impl effect::OnClipboardWrite for EffectHandler {
             .map(|content| String::from_utf8_lossy(content.data).into_owned());
         match text {
             Some(text) => {
-                self.events.send(TerminalBackendEvent::ClipboardStore(text));
+                self.events.send(match write.location() {
+                    ClipboardLocation::Standard => TerminalBackendEvent::ClipboardStore(text),
+                    ClipboardLocation::Selection | ClipboardLocation::Primary => {
+                        TerminalBackendEvent::PrimaryStore(text)
+                    }
+                });
                 write.reply(Ok(())).finish()
             }
             None => write.reply(Err(ClipboardWriteError::Unsupported)).finish(),
@@ -3980,6 +3985,25 @@ mod tests {
         assert_eq!(
             backend_events(&mut events),
             ["PtyWrite(\u{1b}[?997;1n)", "PtyWrite(\u{1b}[?997;1n)",]
+        );
+    }
+
+    #[test]
+    fn clipboard_writes_name_their_target() {
+        let (term, mut events) = test_term(SettingsCursorShape::Block);
+        let mut term = term.lock();
+        for target in ["", "c", "p", "s"] {
+            term.terminal
+                .vt_write(format!("\x1b]52;{target};aGk=\x1b\\").as_bytes());
+        }
+        assert_eq!(
+            backend_events(&mut events),
+            [
+                "ClipboardStore(hi)",
+                "ClipboardStore(hi)",
+                "PrimaryStore(hi)",
+                "PrimaryStore(hi)"
+            ]
         );
     }
 
